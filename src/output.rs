@@ -14,7 +14,7 @@ use thiserror::Error;
 use crate::{
     error::{InternalError, IoError, OutputDestination, Result, RunError, UsageError},
     observer::RunObserver,
-    plan::{EmittedUnit, ExecutionOutcome},
+    plan::{EmittedUnit, ExecutionOutcome, UnitOutput},
     record::{RecordView, SequenceRecordRef},
 };
 
@@ -852,16 +852,6 @@ impl<S> SingleOutput<S> {
 pub(crate) trait SingleRecordOutput {
     /// Write one record.
     fn write_record(&mut self, record: RecordView<'_>) -> SinkResult<()>;
-}
-
-/// Trait for outputs that can consume a full plan execution outcome.
-pub(crate) trait UnitOutput {
-    /// Write the emitted records in one outcome and update output counters.
-    fn write_outcome(
-        &mut self,
-        outcome: &ExecutionOutcome<'_>,
-        observer: &mut RunObserver,
-    ) -> Result<()>;
 }
 
 #[cfg(test)]

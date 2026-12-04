@@ -648,8 +648,15 @@ pub(crate) trait Execute<'a, In> {
     ) -> Result<ExecutionOutcome<'a>>;
 }
 
-type Terminal<'a> =
-    dyn for<'unit> FnMut(ExecutionOutcome<'unit>, &mut RunObserver) -> Result<()> + 'a;
+/// Trait for outputs that can consume a full plan execution outcome.
+pub(crate) trait UnitOutput {
+    /// Write the emitted records in one outcome and update output counters.
+    fn write_outcome(
+        &mut self,
+        outcome: &ExecutionOutcome<'_>,
+        observer: &mut RunObserver,
+    ) -> Result<()>;
+}
 
 fn increment(count: &mut u64) -> Result<()> {
     *count = count
@@ -660,18 +667,19 @@ fn increment(count: &mut u64) -> Result<()> {
     Ok(())
 }
 
-struct Downstream<'a> {
+/// Counts units emitted by a read-set worker and processes them through the remaining plan.
+struct ReadSetOutput<'a> {
     stages: &'a mut [PhysicalPlanItem],
     observer: &'a mut RunObserver,
-    terminal: &'a mut Terminal<'a>,
+    output: &'a mut dyn UnitOutput,
     policy: OrphanPolicy,
     emitted: &'a mut u64,
 }
 
-impl ActiveUnitSink for Downstream<'_> {
+impl ActiveUnitSink for ReadSetOutput<'_> {
     fn emit_unit(&mut self, unit: ActiveUnit<'_>) -> Result<()> {
         increment(self.emitted)?;
-        feed(self.stages, unit, self.observer, self.terminal, self.policy)
+        feed(self.stages, unit, self.observer, self.output, self.policy)
     }
 }
 
@@ -679,7 +687,7 @@ fn feed(
     stages: &mut [PhysicalPlanItem],
     unit: ActiveUnit<'_>,
     observer: &mut RunObserver,
-    terminal: &mut Terminal<'_>,
+    output: &mut dyn UnitOutput,
     policy: OrphanPolicy,
 ) -> Result<()> {
     let Some((head, tail)) = stages.split_first_mut() else {
@@ -687,8 +695,8 @@ fn feed(
             ActiveUnit::Single(record) => EmittedUnit::Single(record),
             ActiveUnit::Pair(pair) => EmittedUnit::Pair(pair),
         };
-        return terminal(
-            ExecutionOutcome {
+        return output.write_outcome(
+            &ExecutionOutcome {
                 emitted,
                 rejection_count: 0,
             },
@@ -710,17 +718,17 @@ fn feed(
                         ActiveUnit::Single(record) => EmittedUnit::Single(record),
                         ActiveUnit::Pair(pair) => EmittedUnit::Pair(pair),
                     };
-                    terminal(context.outcome(emitted), context.observer)
+                    output.write_outcome(&context.outcome(emitted), context.observer)
                 }
-                StepOutcome::Continue(next) => feed(tail, next, context.observer, terminal, policy),
-                StepOutcome::Stop(outcome) => terminal(outcome, context.observer),
+                StepOutcome::Continue(next) => feed(tail, next, context.observer, output, policy),
+                StepOutcome::Stop(outcome) => output.write_outcome(&outcome, context.observer),
             }
         }
         PhysicalPlanItem::ReadSet(stage) => {
-            let mut sink = Downstream {
+            let mut sink = ReadSetOutput {
                 stages: tail,
                 observer,
-                terminal,
+                output,
                 policy,
                 emitted: &mut stage.stats.emitted,
             };
@@ -740,7 +748,7 @@ impl Plan<Execution> {
         &mut self,
         unit: ActiveUnit<'_>,
         observer: &mut RunObserver,
-        terminal: &mut Terminal<'_>,
+        output: &mut dyn UnitOutput,
     ) -> Result<()> {
         if self.failed {
             return Err(InternalError::PlanInvariant {
@@ -752,7 +760,7 @@ impl Plan<Execution> {
             &mut self.physical_items,
             unit,
             observer,
-            terminal,
+            output,
             self.orphan_policy,
         );
         self.failed = result.is_err();
@@ -763,7 +771,7 @@ impl Plan<Execution> {
     pub fn finish(
         mut self,
         observer: &mut RunObserver,
-        terminal: &mut Terminal<'_>,
+        output: &mut dyn UnitOutput,
     ) -> Result<Vec<ReadSetStats>> {
         if self.failed {
             return Err(InternalError::PlanInvariant {
@@ -775,10 +783,10 @@ impl Plan<Execution> {
             let (head, tail) = self.physical_items.split_at_mut(index + 1);
             if let PhysicalPlanItem::ReadSet(stage) = &mut head[index] {
                 let worker = stage.worker.take().expect("worker present");
-                let mut sink = Downstream {
+                let mut sink = ReadSetOutput {
                     stages: tail,
                     observer,
-                    terminal,
+                    output,
                     policy: self.orphan_policy,
                     emitted: &mut stage.stats.emitted,
                 };
@@ -864,6 +872,7 @@ mod tests {
         ActiveUnitSink, BuildPlan, Execute, ExecutionOutcome, FilterStep, Logical, OrphanPolicy,
         PairRelation, PhysicalPlanItem, Plan, PrepareExecutionStep, ReadFilter, ReadSetTransform,
         ReadTransform, RecordPair, RejectionReason, TransformArena, TransformResult, TransformStep,
+        UnitOutput,
     };
     use crate::{
         error::{InternalError, RunError},
@@ -878,6 +887,20 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         },
     };
+
+    // Test callbacks implement the same completed-outcome contract as production outputs.
+    impl<F> UnitOutput for F
+    where
+        F: FnMut(&ExecutionOutcome<'_>, &mut RunObserver) -> crate::error::Result<()>,
+    {
+        fn write_outcome(
+            &mut self,
+            outcome: &ExecutionOutcome<'_>,
+            observer: &mut RunObserver,
+        ) -> crate::error::Result<()> {
+            self(outcome, observer)
+        }
+    }
 
     #[derive(Debug)]
     struct TooShort;
@@ -1601,7 +1624,7 @@ mod tests {
             let mut plan = recipe.compile().expect("prepare");
             let mut observer = RunObserver::new("test".to_owned());
             let mut emitted = Vec::new();
-            let mut terminal = |outcome: ExecutionOutcome<'_>, observer: &mut RunObserver| {
+            let mut terminal = |outcome: &ExecutionOutcome<'_>, observer: &mut RunObserver| {
                 for record in outcome.emitted() {
                     observer.record_emitted(record.sequence().len());
                     emitted.push(record.sequence().to_vec());
@@ -1661,7 +1684,7 @@ mod tests {
             .expect("prepare");
         let mut observer = RunObserver::new("test".to_owned());
         let mut rejections = 0;
-        let mut terminal = |outcome: ExecutionOutcome<'_>, _: &mut RunObserver| {
+        let mut terminal = |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
             rejections += outcome.rejection_count();
             Ok(())
         };
@@ -1687,7 +1710,7 @@ mod tests {
             .expect("prepare");
         let mut observer = RunObserver::new("test".to_owned());
         let mut terminal =
-            |_: ExecutionOutcome<'_>, _: &mut RunObserver| -> crate::error::Result<()> {
+            |_: &ExecutionOutcome<'_>, _: &mut RunObserver| -> crate::error::Result<()> {
                 Err(InternalError::PlanInvariant {
                     detail: "sink failure".to_owned(),
                 }
@@ -1745,7 +1768,7 @@ mod tests {
             .compile()
             .expect("prepare");
         let mut observer = RunObserver::new("test".to_owned());
-        let mut terminal = |_: ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
+        let mut terminal = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
         assert!(plan.finish(&mut observer, &mut terminal).is_err());
         assert_eq!(finishes.load(Ordering::SeqCst), 0);
     }
@@ -1758,7 +1781,7 @@ mod tests {
             .expect("prepare");
         let mut observer = RunObserver::new("test".to_owned());
         let mut seen = None;
-        let mut terminal = |outcome: ExecutionOutcome<'_>, _: &mut RunObserver| {
+        let mut terminal = |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
             seen = Some((outcome.rejection_count(), outcome.emitted().count()));
             Ok(())
         };
