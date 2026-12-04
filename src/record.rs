@@ -268,6 +268,19 @@ impl<'record> RecordPair<'record> {
         self.right
     }
 
+    /// Reconstruct a previously validated pair after atomic owned storage or spilling.
+    ///
+    /// Both records must come from the same stored pair, in their original mate roles.
+    /// This is not an ingress constructor: it neither matches names nor repeats admission.
+    pub(crate) fn from_preserved_mates(
+        left: RecordView<'record>,
+        right: RecordView<'record>,
+    ) -> Self {
+        debug_assert_eq!(left.sequence().len(), left.quality().len());
+        debug_assert_eq!(right.sequence().len(), right.quality().len());
+        Self { left, right }
+    }
+
     /// Replace both records while preserving their established ingress relationship.
     #[allow(
         clippy::unused_self,

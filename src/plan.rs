@@ -253,67 +253,63 @@ pub(crate) trait ExecutionStep: Send {
     ) -> Result<StepOutcome<'a>>;
 }
 
-/// Source of active read units for whole-read-set transforms.
-#[allow(
-    dead_code,
-    reason = "read-set execution is scaffolded before concrete read-set transforms"
-)]
-pub(crate) trait ActiveUnitSource {
-    /// Return the next active unit, or `None` when the source is exhausted.
-    fn next_unit(&mut self) -> Result<Option<ActiveUnit<'_>>>;
-}
-
-/// Sink for active read units emitted by whole-read-set transforms.
-#[allow(
-    dead_code,
-    reason = "read-set execution is scaffolded before concrete read-set transforms"
-)]
+/// Sink for units emitted synchronously by a read-set worker.
 pub(crate) trait ActiveUnitSink {
-    /// Emit one active unit downstream.
+    /// Process a unit before its borrowed storage can be reused.
     fn emit_unit(&mut self, unit: ActiveUnit<'_>) -> Result<()>;
 }
 
-/// Contract for transforms that operate over a streamable read set.
-#[allow(
-    dead_code,
-    reason = "read-set execution is scaffolded before concrete read-set transforms"
-)]
+/// A prepared, one-shot read-set worker. Retained units must be owned by the worker.
+/// Workers must propagate downstream errors. Definitions are reusable; compilation creates
+/// independent workers. Emissions continue through the remaining plan, both during ingestion
+/// and successful EOF finalization. Cleanup on error must not emit more units.
 pub(crate) trait ReadSetTransform: Send + 'static {
-    /// Stable machine-readable transform code suitable for aggregation.
+    /// Stable operation code.
     fn code(&self) -> &'static str;
-
-    /// Consume active units from `input` and emit transformed units to `output`.
-    ///
-    /// Units borrowed from `input` are short-lived. Implementations that need to retain or reorder
-    /// records must copy, spill, or otherwise store them using operation-owned storage.
-    fn transform_read_set(
-        &mut self,
-        input: &mut dyn ActiveUnitSource,
-        output: &mut dyn ActiveUnitSink,
-    ) -> Result<()>;
+    /// Consume a borrowed input, owning any data retained after this call.
+    fn ingest(&mut self, unit: ActiveUnit<'_>, downstream: &mut dyn ActiveUnitSink) -> Result<()>;
+    /// Finish at verified EOF. On failure the remaining workers are dropped, not finished.
+    fn finish(self: Box<Self>, downstream: &mut dyn ActiveUnitSink) -> Result<()>;
 }
 
 enum LogicalPlanItem {
     PerUnit(Box<dyn PrepareExecutionStep>),
-    #[allow(
-        dead_code,
-        reason = "read-set logical items are currently exercised by tests only"
-    )]
     ReadSet(Box<dyn PrepareExecutionStep<dyn ReadSetTransform>>),
 }
 
 enum PhysicalPlanItem {
     PerUnitChain(PerUnitChain),
-    ReadSet(Box<dyn ReadSetTransform>),
+    ReadSet(ReadSetStage),
+}
+
+struct ReadSetStage {
+    worker: Option<Box<dyn ReadSetTransform>>,
+    stats: ReadSetStats,
+}
+
+/// Execution-unit counts returned only after the complete plan drains successfully.
+///
+/// A single or an intact pair each counts as one unit. These counts do not classify rejections;
+/// arbitrary operations may expand or change the cardinality of their units.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ReadSetStats {
+    /// Units successfully accepted by this worker.
+    pub ingested: u64,
+    /// Units emitted before downstream filtering or transformation.
+    pub emitted: u64,
 }
 
 struct PerUnitChain {
     steps: Vec<Box<dyn ExecutionStep>>,
+    arena: TransformArena,
 }
 
 impl PerUnitChain {
     fn new(steps: Vec<Box<dyn ExecutionStep>>) -> Self {
-        Self { steps }
+        Self {
+            steps,
+            arena: TransformArena::new(),
+        }
     }
 
     fn push(&mut self, step: Box<dyn ExecutionStep>) {
@@ -322,10 +318,18 @@ impl PerUnitChain {
 
     fn execute_unit<'a>(
         &mut self,
+        unit: ActiveUnit<'a>,
+        context: &mut StepContext<'a, '_>,
+    ) -> Result<StepOutcome<'a>> {
+        Self::execute_steps(&mut self.steps, unit, context)
+    }
+
+    fn execute_steps<'a>(
+        steps: &mut [Box<dyn ExecutionStep>],
         mut unit: ActiveUnit<'a>,
         context: &mut StepContext<'a, '_>,
     ) -> Result<StepOutcome<'a>> {
-        for step in &mut self.steps {
+        for step in steps {
             match step.apply(unit, context)? {
                 StepOutcome::Continue(next) => unit = next,
                 StepOutcome::Stop(outcome) => return Ok(StepOutcome::Stop(outcome)),
@@ -494,6 +498,7 @@ pub(crate) struct Plan<S> {
     logical_items: Vec<LogicalPlanItem>,
     physical_items: Vec<PhysicalPlanItem>,
     orphan_policy: OrphanPolicy,
+    failed: bool,
     _state: PhantomData<S>,
 }
 
@@ -504,6 +509,7 @@ impl Plan<Logical> {
             logical_items: Vec::new(),
             physical_items: Vec::new(),
             orphan_policy: OrphanPolicy::default(),
+            failed: false,
             _state: PhantomData,
         }
     }
@@ -520,10 +526,6 @@ pub(crate) trait BuildPlan: Sized {
         O: PrepareExecutionStep;
 
     /// Append one whole-read-set transform to the plan.
-    #[allow(
-        dead_code,
-        reason = "read-set transforms are currently scaffolded for future features"
-    )]
     fn read_set_transform<T>(self, transform: T) -> Self
     where
         T: PrepareExecutionStep<dyn ReadSetTransform>;
@@ -589,7 +591,10 @@ impl BuildPlan for Plan<Logical> {
                     }
                 }
                 LogicalPlanItem::ReadSet(transform) => {
-                    physical_items.push(PhysicalPlanItem::ReadSet(transform.prepare()?));
+                    physical_items.push(PhysicalPlanItem::ReadSet(ReadSetStage {
+                        worker: Some(transform.prepare()?),
+                        stats: ReadSetStats::default(),
+                    }));
                 }
             }
         }
@@ -598,6 +603,7 @@ impl BuildPlan for Plan<Logical> {
             logical_items: Vec::new(),
             physical_items,
             orphan_policy: self.orphan_policy,
+            failed: false,
             _state: PhantomData,
         })
     }
@@ -642,7 +648,153 @@ pub(crate) trait Execute<'a, In> {
     ) -> Result<ExecutionOutcome<'a>>;
 }
 
+type Terminal<'a> =
+    dyn for<'unit> FnMut(ExecutionOutcome<'unit>, &mut RunObserver) -> Result<()> + 'a;
+
+fn increment(count: &mut u64) -> Result<()> {
+    *count = count
+        .checked_add(1)
+        .ok_or_else(|| InternalError::PlanInvariant {
+            detail: "read-set stage count overflow".to_owned(),
+        })?;
+    Ok(())
+}
+
+struct Downstream<'a> {
+    stages: &'a mut [PhysicalPlanItem],
+    observer: &'a mut RunObserver,
+    terminal: &'a mut Terminal<'a>,
+    policy: OrphanPolicy,
+    emitted: &'a mut u64,
+}
+
+impl ActiveUnitSink for Downstream<'_> {
+    fn emit_unit(&mut self, unit: ActiveUnit<'_>) -> Result<()> {
+        increment(self.emitted)?;
+        feed(self.stages, unit, self.observer, self.terminal, self.policy)
+    }
+}
+
+fn feed(
+    stages: &mut [PhysicalPlanItem],
+    unit: ActiveUnit<'_>,
+    observer: &mut RunObserver,
+    terminal: &mut Terminal<'_>,
+    policy: OrphanPolicy,
+) -> Result<()> {
+    let Some((head, tail)) = stages.split_first_mut() else {
+        let emitted = match unit {
+            ActiveUnit::Single(record) => EmittedUnit::Single(record),
+            ActiveUnit::Pair(pair) => EmittedUnit::Pair(pair),
+        };
+        return terminal(
+            ExecutionOutcome {
+                emitted,
+                rejection_count: 0,
+            },
+            observer,
+        );
+    };
+    match head {
+        PhysicalPlanItem::PerUnitChain(chain) => {
+            chain.arena.reset();
+            let mut context = StepContext {
+                arena: &chain.arena,
+                observer,
+                orphan_policy: policy,
+                rejection_count: 0,
+            };
+            match PerUnitChain::execute_steps(&mut chain.steps, unit, &mut context)? {
+                StepOutcome::Continue(next) if tail.is_empty() => {
+                    let emitted = match next {
+                        ActiveUnit::Single(record) => EmittedUnit::Single(record),
+                        ActiveUnit::Pair(pair) => EmittedUnit::Pair(pair),
+                    };
+                    terminal(context.outcome(emitted), context.observer)
+                }
+                StepOutcome::Continue(next) => feed(tail, next, context.observer, terminal, policy),
+                StepOutcome::Stop(outcome) => terminal(outcome, context.observer),
+            }
+        }
+        PhysicalPlanItem::ReadSet(stage) => {
+            let mut sink = Downstream {
+                stages: tail,
+                observer,
+                terminal,
+                policy,
+                emitted: &mut stage.stats.emitted,
+            };
+            stage
+                .worker
+                .as_mut()
+                .expect("worker present")
+                .ingest(unit, &mut sink)?;
+            increment(&mut stage.stats.ingested)
+        }
+    }
+}
+
 impl Plan<Execution> {
+    /// Feed one admitted unit synchronously. Errors poison the runner; it must be dropped.
+    pub fn ingest(
+        &mut self,
+        unit: ActiveUnit<'_>,
+        observer: &mut RunObserver,
+        terminal: &mut Terminal<'_>,
+    ) -> Result<()> {
+        if self.failed {
+            return Err(InternalError::PlanInvariant {
+                detail: "read-set runner already failed".to_owned(),
+            }
+            .into());
+        }
+        let result = feed(
+            &mut self.physical_items,
+            unit,
+            observer,
+            terminal,
+            self.orphan_policy,
+        );
+        self.failed = result.is_err();
+        result
+    }
+
+    /// Finish workers in stage order only after verified EOF; return boundary counts on success.
+    pub fn finish(
+        mut self,
+        observer: &mut RunObserver,
+        terminal: &mut Terminal<'_>,
+    ) -> Result<Vec<ReadSetStats>> {
+        if self.failed {
+            return Err(InternalError::PlanInvariant {
+                detail: "read-set runner already failed".to_owned(),
+            }
+            .into());
+        }
+        for index in 0..self.physical_items.len() {
+            let (head, tail) = self.physical_items.split_at_mut(index + 1);
+            if let PhysicalPlanItem::ReadSet(stage) = &mut head[index] {
+                let worker = stage.worker.take().expect("worker present");
+                let mut sink = Downstream {
+                    stages: tail,
+                    observer,
+                    terminal,
+                    policy: self.orphan_policy,
+                    emitted: &mut stage.stats.emitted,
+                };
+                worker.finish(&mut sink)?;
+            }
+        }
+        Ok(self
+            .physical_items
+            .into_iter()
+            .filter_map(|stage| match stage {
+                PhysicalPlanItem::ReadSet(stage) => Some(stage.stats),
+                PhysicalPlanItem::PerUnitChain(_) => None,
+            })
+            .collect())
+    }
+
     /// Execute all compiled steps against one active unit.
     fn execute_unit<'a>(
         &mut self,
@@ -669,7 +821,7 @@ impl Plan<Execution> {
                     return Err(InternalError::PlanInvariant {
                         detail: format!(
                             "read-set transform `{}` requires whole-read-set execution",
-                            transform.code()
+                            transform.worker.as_ref().expect("worker present").code()
                         ),
                     }
                     .into());
@@ -709,10 +861,9 @@ impl<'a> Execute<'a, RecordPair<'a>> for Plan<Execution> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActiveUnitSink, ActiveUnitSource, BuildPlan, Execute, ExecutionOutcome, FilterStep,
-        Logical, OrphanPolicy, PairRelation, PhysicalPlanItem, Plan, PrepareExecutionStep,
-        ReadFilter, ReadSetTransform, ReadTransform, RecordPair, RejectionReason, TransformArena,
-        TransformResult, TransformStep,
+        ActiveUnitSink, BuildPlan, Execute, ExecutionOutcome, FilterStep, Logical, OrphanPolicy,
+        PairRelation, PhysicalPlanItem, Plan, PrepareExecutionStep, ReadFilter, ReadSetTransform,
+        ReadTransform, RecordPair, RejectionReason, TransformArena, TransformResult, TransformStep,
     };
     use crate::{
         error::{InternalError, RunError},
@@ -816,11 +967,14 @@ mod tests {
             "fake_read_set"
         }
 
-        fn transform_read_set(
+        fn ingest(
             &mut self,
-            _input: &mut dyn ActiveUnitSource,
+            _unit: super::ActiveUnit<'_>,
             _output: &mut dyn ActiveUnitSink,
         ) -> crate::error::Result<()> {
+            Ok(())
+        }
+        fn finish(self: Box<Self>, _output: &mut dyn ActiveUnitSink) -> crate::error::Result<()> {
             Ok(())
         }
     }
@@ -857,11 +1011,14 @@ mod tests {
         fn code(&self) -> &'static str {
             "tracked"
         }
-        fn transform_read_set(
+        fn ingest(
             &mut self,
-            _input: &mut dyn ActiveUnitSource,
+            _unit: super::ActiveUnit<'_>,
             _output: &mut dyn ActiveUnitSink,
         ) -> crate::error::Result<()> {
+            Ok(())
+        }
+        fn finish(self: Box<Self>, _output: &mut dyn ActiveUnitSink) -> crate::error::Result<()> {
             Ok(())
         }
     }
@@ -1360,5 +1517,264 @@ mod tests {
             .map(|record| record.sequence())
             .collect::<Vec<_>>();
         assert_eq!(emitted, vec![b"AAAAAA".as_slice(), b"CCCCCC".as_slice()]);
+    }
+    struct BufferSet {
+        held: Vec<Vec<u8>>,
+        finishes: Arc<AtomicUsize>,
+    }
+    struct BufferDefinition(Arc<AtomicUsize>);
+    impl PrepareExecutionStep<dyn ReadSetTransform> for BufferDefinition {
+        fn prepare(&self) -> crate::error::Result<Box<dyn ReadSetTransform>> {
+            Ok(Box::new(BufferSet {
+                held: Vec::new(),
+                finishes: Arc::clone(&self.0),
+            }))
+        }
+    }
+    impl ReadSetTransform for BufferSet {
+        fn code(&self) -> &'static str {
+            "buffer"
+        }
+        fn ingest(
+            &mut self,
+            unit: super::ActiveUnit<'_>,
+            sink: &mut dyn ActiveUnitSink,
+        ) -> crate::error::Result<()> {
+            let super::ActiveUnit::Single(record) = unit else {
+                panic!("single expected")
+            };
+            if self.held.is_empty() {
+                self.held.push(record.sequence().to_vec());
+                Ok(())
+            } else {
+                sink.emit_unit(unit)
+            }
+        }
+        fn finish(self: Box<Self>, sink: &mut dyn ActiveUnitSink) -> crate::error::Result<()> {
+            self.finishes.fetch_add(1, Ordering::SeqCst);
+            for sequence in &self.held {
+                let quality = vec![b'I'; sequence.len()];
+                sink.emit_unit(super::ActiveUnit::Single(RecordView::new(
+                    b"held", sequence, &quality,
+                )))?;
+            }
+            Ok(())
+        }
+    }
+    struct ArenaCopy;
+    impl ReadTransform for ArenaCopy {
+        fn code(&self) -> &'static str {
+            "copy"
+        }
+        fn apply<'a>(
+            &self,
+            record: RecordView<'a>,
+            arena: &'a TransformArena,
+        ) -> TransformResult<'a> {
+            TransformResult {
+                record: record
+                    .with_sequence_and_quality(
+                        arena.alloc_slice_copy(record.sequence()),
+                        arena.alloc_slice_copy(record.quality()),
+                    )
+                    .expect("same lengths"),
+                applied: true,
+            }
+        }
+    }
+    impl PrepareExecutionStep for ArenaCopy {
+        fn prepare(&self) -> crate::error::Result<Box<dyn super::ExecutionStep>> {
+            Ok(Box::new(TransformStep(Self)))
+        }
+    }
+
+    #[test]
+    fn read_set_runner_composes_owned_delayed_and_immediate_units() {
+        let finishes = Arc::new(AtomicUsize::new(0));
+        let recipe = Plan::<Logical>::new()
+            .step(ArenaCopy)
+            .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
+            .step(ArenaCopy)
+            .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
+            .step(ArenaCopy);
+        for _ in 0..2 {
+            let mut plan = recipe.compile().expect("prepare");
+            let mut observer = RunObserver::new("test".to_owned());
+            let mut emitted = Vec::new();
+            let mut terminal = |outcome: ExecutionOutcome<'_>, observer: &mut RunObserver| {
+                for record in outcome.emitted() {
+                    observer.record_emitted(record.sequence().len());
+                    emitted.push(record.sequence().to_vec());
+                }
+                Ok(())
+            };
+            let mut input = b"AAAA".to_vec();
+            let quality = b"IIII";
+            plan.ingest(
+                super::ActiveUnit::Single(RecordView::new(b"x", &input, quality)),
+                &mut observer,
+                &mut terminal,
+            )
+            .expect("first");
+            input.copy_from_slice(b"CCCC");
+            plan.ingest(
+                super::ActiveUnit::Single(RecordView::new(b"x", &input, quality)),
+                &mut observer,
+                &mut terminal,
+            )
+            .expect("second");
+            input.copy_from_slice(b"GGGG");
+            plan.ingest(
+                super::ActiveUnit::Single(RecordView::new(b"x", &input, quality)),
+                &mut observer,
+                &mut terminal,
+            )
+            .expect("third");
+            assert_eq!(observer.reads_emitted, 1);
+            let stats = plan.finish(&mut observer, &mut terminal).expect("finish");
+            assert_eq!(
+                stats,
+                vec![
+                    super::ReadSetStats {
+                        ingested: 3,
+                        emitted: 3
+                    };
+                    2
+                ]
+            );
+            assert_eq!(
+                emitted,
+                [b"GGGG".to_vec(), b"AAAA".to_vec(), b"CCCC".to_vec()]
+            );
+            assert_eq!(observer.transform_counts["copy"], 9);
+        }
+        assert_eq!(finishes.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn read_set_empty_finish_and_pair_rejection_reach_terminal() {
+        let finishes = Arc::new(AtomicUsize::new(0));
+        let mut plan = Plan::<Logical>::new()
+            .step(MinLength::new(6))
+            .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
+            .compile()
+            .expect("prepare");
+        let mut observer = RunObserver::new("test".to_owned());
+        let mut rejections = 0;
+        let mut terminal = |outcome: ExecutionOutcome<'_>, _: &mut RunObserver| {
+            rejections += outcome.rejection_count();
+            Ok(())
+        };
+        plan.ingest(
+            super::ActiveUnit::Pair(pair(b"ACGTAC", b"ACGT")),
+            &mut observer,
+            &mut terminal,
+        )
+        .expect("rejected");
+        let stats = plan.finish(&mut observer, &mut terminal).expect("finish");
+        assert_eq!(rejections, 1);
+        assert_eq!(stats, [super::ReadSetStats::default()]);
+        assert_eq!(finishes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn read_set_error_poisoning_skips_all_finalization() {
+        let finishes = Arc::new(AtomicUsize::new(0));
+        let mut plan = Plan::<Logical>::new()
+            .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
+            .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
+            .compile()
+            .expect("prepare");
+        let mut observer = RunObserver::new("test".to_owned());
+        let mut terminal =
+            |_: ExecutionOutcome<'_>, _: &mut RunObserver| -> crate::error::Result<()> {
+                Err(InternalError::PlanInvariant {
+                    detail: "sink failure".to_owned(),
+                }
+                .into())
+            };
+        for _ in 0..2 {
+            plan.ingest(
+                super::ActiveUnit::Single(record(b"ACGT")),
+                &mut observer,
+                &mut terminal,
+            )
+            .expect("ingest");
+        }
+        assert!(
+            plan.ingest(
+                super::ActiveUnit::Single(record(b"ACGT")),
+                &mut observer,
+                &mut terminal
+            )
+            .is_err()
+        );
+        assert!(plan.finish(&mut observer, &mut terminal).is_err());
+        assert_eq!(finishes.load(Ordering::SeqCst), 0);
+    }
+    struct FailingFinish;
+    impl PrepareExecutionStep<dyn ReadSetTransform> for FailingFinish {
+        fn prepare(&self) -> crate::error::Result<Box<dyn ReadSetTransform>> {
+            Ok(Box::new(Self))
+        }
+    }
+    impl ReadSetTransform for FailingFinish {
+        fn code(&self) -> &'static str {
+            "failing_finish"
+        }
+        fn ingest(
+            &mut self,
+            _: super::ActiveUnit<'_>,
+            _: &mut dyn ActiveUnitSink,
+        ) -> crate::error::Result<()> {
+            Ok(())
+        }
+        fn finish(self: Box<Self>, _: &mut dyn ActiveUnitSink) -> crate::error::Result<()> {
+            Err(InternalError::PlanInvariant {
+                detail: "finish failure".to_owned(),
+            }
+            .into())
+        }
+    }
+    #[test]
+    fn read_set_finish_failure_does_not_finish_downstream() {
+        let finishes = Arc::new(AtomicUsize::new(0));
+        let plan = Plan::<Logical>::new()
+            .read_set_transform(FailingFinish)
+            .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
+            .compile()
+            .expect("prepare");
+        let mut observer = RunObserver::new("test".to_owned());
+        let mut terminal = |_: ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
+        assert!(plan.finish(&mut observer, &mut terminal).is_err());
+        assert_eq!(finishes.load(Ordering::SeqCst), 0);
+    }
+    #[test]
+    fn read_set_runner_preserves_stream_only_orphan_outcome() {
+        let mut plan = Plan::<Logical>::new()
+            .step(MinLength::new(6))
+            .orphan_policy(OrphanPolicy::EmitOrphan)
+            .compile()
+            .expect("prepare");
+        let mut observer = RunObserver::new("test".to_owned());
+        let mut seen = None;
+        let mut terminal = |outcome: ExecutionOutcome<'_>, _: &mut RunObserver| {
+            seen = Some((outcome.rejection_count(), outcome.emitted().count()));
+            Ok(())
+        };
+        plan.ingest(
+            super::ActiveUnit::Pair(pair(b"ACGTAC", b"ACGT")),
+            &mut observer,
+            &mut terminal,
+        )
+        .expect("ingest");
+        plan.finish(&mut observer, &mut terminal).expect("finish");
+        assert_eq!(seen, Some((1, 1)));
+    }
+    #[test]
+    fn read_set_counter_overflow_is_an_error() {
+        let mut count = u64::MAX;
+        assert!(super::increment(&mut count).is_err());
+        assert_eq!(count, u64::MAX);
     }
 }

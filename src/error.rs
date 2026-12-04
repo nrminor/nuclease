@@ -690,6 +690,12 @@ enum AccessionSyntaxProblem {
 /// Semantically invalid selections discovered after successful CLI parsing or input resolution.
 #[derive(Debug, Error)]
 pub(crate) enum UsageError {
+    #[error("--merge-pairs cannot yet be combined with --sort or --dedup")]
+    MergeWithSorting,
+    #[error("sorting resource overrides require --sort or --dedup")]
+    SortResourcesWithoutOperation,
+    #[error("sorting memory must be a positive integer in MiB that fits the platform byte limit")]
+    SortMemoryBudget,
     #[error("invalid index construction parameters k={k}, w={w}")]
     IndexParameters {
         k: u8,
@@ -944,6 +950,12 @@ impl fmt::Display for OutputDestination {
 /// External local read, required-output, and requested-report failures.
 #[derive(Debug, Error)]
 pub(crate) enum IoError {
+    #[error("sorting failed during {operation}")]
+    Sort {
+        operation: &'static str,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     #[error("failed while reading {role} reference {path}")]
     Reference {
         role: &'static str,

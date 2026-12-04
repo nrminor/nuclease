@@ -26,6 +26,7 @@ mod property_tests;
 mod quality;
 mod record;
 mod report;
+mod sort;
 
 use clap::Parser;
 

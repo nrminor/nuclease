@@ -13,8 +13,8 @@ use crate::{
     cli::{AdmissionPolicy, Cli, Ingress, UiPolicy},
     ena::{Accession, EnaClient, EnaInput},
     error::{
-        self, InputOrigin, PairConstructionError, PairedInputLayout, Result, UnavailableInputError,
-        UsageError,
+        self, InputOrigin, InternalError, PairConstructionError, PairedInputLayout, Result,
+        UnavailableInputError, UsageError,
     },
     filter::{
         MaxNsFilter, MinEntropyFilter, MinLengthFilter, MinMeanQualityFilter,
@@ -23,11 +23,15 @@ use crate::{
     observer::{InvalidInputEvent, InvalidInputReport, RunObserver},
     output::{OutputArgs, PairedOutputHandle, SingleOutputHandle, UnitOutput},
     pair_merge::MergePairsTransform,
-    plan::{BuildPlan, Execute, Execution, Logical, OrphanPolicy, Plan, TransformArena},
+    plan::{
+        ActiveUnit, BuildPlan, Execute, Execution, Logical, OrphanPolicy, Plan, ReadSetStats,
+        TransformArena,
+    },
     progress::ProgressReporter,
     quality::{QualityBinCount, QualityBinTransform, QualityTrimTransform},
     record::{InputSource, LeftMate, MateRecord, MateSide, RecordPair, RecordView, RightMate},
     report::{self, RunContext as RunSummaryContext, RunLayout},
+    sort::SortConfig,
 };
 
 struct SingleEnd;
@@ -207,6 +211,7 @@ struct RunConfig {
     adapter_preset: AdapterPreset,
     merge_pairs: bool,
     passthrough: bool,
+    sorting: Option<SortConfig>,
     merge_min_overlap: usize,
     merge_max_mismatch_rate: f32,
     merge_min_correction_delta_q: u8,
@@ -219,6 +224,25 @@ struct RunConfig {
 impl TryFrom<&Cli> for RunConfig {
     type Error = crate::error::RunError;
     fn try_from(cli: &Cli) -> Result<Self> {
+        let sorting = cli.sorting.sort || cli.sorting.dedup;
+        // TEMPORARY UPSTREAM LIMITATION: merging can mix singles and complete pairs.
+        // Remove this guard when suitable upstream mixed-unit support is integrated,
+        // including merged singles: https://github.com/nrminor/spillover/issues/15
+        if sorting && cli.merge_pairs {
+            return Err(UsageError::MergeWithSorting.into());
+        }
+        if !sorting
+            && (cli.sorting.sort_memory_mib.is_some() || cli.sorting.sort_temp_dir.is_some())
+        {
+            return Err(UsageError::SortResourcesWithoutOperation.into());
+        }
+        let sort_memory_bytes = cli
+            .sorting
+            .sort_memory_mib
+            .unwrap_or(1024)
+            .checked_mul(1024 * 1024)
+            .filter(|bytes| *bytes > 0)
+            .ok_or(UsageError::SortMemoryBudget)?;
         Ok(Self {
             selection: MinimizerFilter::builder()
                 .enrich_index(cli.enrich_index.as_deref())
@@ -253,6 +277,12 @@ impl TryFrom<&Cli> for RunConfig {
             adapter_preset: cli.adapter_preset,
             merge_pairs: cli.merge_pairs,
             passthrough: cli.passthrough,
+            sorting: sorting.then(|| SortConfig {
+                paired: false,
+                memory_budget: sort_memory_bytes,
+                temp_dir: cli.sorting.sort_temp_dir.clone(),
+                dedup: cli.sorting.dedup,
+            }),
             merge_min_overlap: cli.merge_min_overlap,
             merge_max_mismatch_rate: cli.merge_max_mismatch_rate,
             merge_min_correction_delta_q: cli.merge_min_correction_delta_q,
@@ -265,6 +295,45 @@ impl TryFrom<&Cli> for RunConfig {
 }
 
 impl RunConfig {
+    fn record_sort_completion(
+        &self,
+        counts: &[ReadSetStats],
+        paired: bool,
+        observer: &mut RunObserver,
+    ) -> Result<()> {
+        let Some(sorting) = &self.sorting else {
+            if counts.is_empty() {
+                return Ok(());
+            }
+            return Err(InternalError::PlanInvariant {
+                detail: "unexpected read-set statistics in an ordinary CLI plan".to_owned(),
+            }
+            .into());
+        };
+        // This CLI plan installs exactly one combined sorting/optional-dedup stage.
+        // Boundary counts are not a rejection protocol for arbitrary set operations.
+        let [counts] = counts else {
+            return Err(InternalError::PlanInvariant {
+                detail: "sorting plan must complete exactly one read-set stage".to_owned(),
+            }
+            .into());
+        };
+        let removed = counts.ingested.checked_sub(counts.emitted).ok_or_else(|| {
+            InternalError::PlanInvariant {
+                detail: "sorting emitted more units than it received".to_owned(),
+            }
+        })?;
+        if sorting.dedup {
+            observer.record_duplicates(removed, paired)?;
+        } else if removed != 0 {
+            return Err(InternalError::PlanInvariant {
+                detail: "sorting without deduplication removed units".to_owned(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     fn validate_layout(&self, layout: RunLayout) -> Result<()> {
         if self.merge_pairs && layout == RunLayout::Single {
             return Err(UsageError::MergeRequiresPairedInput.into());
@@ -277,39 +346,49 @@ impl RunConfig {
         self.validate_layout(layout)?;
 
         let plan = Plan::<Logical>::new();
-        if self.passthrough {
-            return plan.orphan_policy(OrphanPolicy::DropPair).compile();
-        }
+        let plan = if self.passthrough {
+            plan
+        } else {
+            let plan = match &self.selection {
+                Some(selection) => plan.step(selection.clone()),
+                None => plan,
+            };
 
-        let plan = match &self.selection {
-            Some(selection) => plan.step(selection.clone()),
-            None => plan,
+            let plan = if self.merge_pairs && layout == RunLayout::Paired {
+                plan.merge_pairs(crate::pair_merge::MergePairsConfig {
+                    min_overlap: self.merge_min_overlap,
+                    max_mismatch_rate: self.merge_max_mismatch_rate,
+                    min_correction_delta_q: self.merge_min_correction_delta_q,
+                })
+            } else {
+                plan
+            };
+            let plan = plan.max_ns(self.max_ns);
+            let plan = match self.adapter_preset.catalog() {
+                Some(catalog) => plan.trim_adapters(catalog),
+                None => plan,
+            };
+
+            let plan = plan
+                .quality_trim(self.trim_min_q)
+                .min_length(self.min_length)
+                .min_mean_q(self.min_mean_q)
+                .min_entropy(self.min_entropy);
+
+            match self.bin_qualities {
+                Some(count) => plan.quality_bin(count),
+                None => plan,
+            }
         };
-
-        let plan = if self.merge_pairs && layout == RunLayout::Paired {
-            plan.merge_pairs(crate::pair_merge::MergePairsConfig {
-                min_overlap: self.merge_min_overlap,
-                max_mismatch_rate: self.merge_max_mismatch_rate,
-                min_correction_delta_q: self.merge_min_correction_delta_q,
+        let plan = if let Some(sorting) = &self.sorting {
+            plan.read_set_transform(SortConfig {
+                paired: layout == RunLayout::Paired,
+                memory_budget: sorting.memory_budget,
+                temp_dir: sorting.temp_dir.clone(),
+                dedup: sorting.dedup,
             })
         } else {
             plan
-        };
-        let plan = plan.max_ns(self.max_ns);
-        let plan = match self.adapter_preset.catalog() {
-            Some(catalog) => plan.trim_adapters(catalog),
-            None => plan,
-        };
-
-        let plan = plan
-            .quality_trim(self.trim_min_q)
-            .min_length(self.min_length)
-            .min_mean_q(self.min_mean_q)
-            .min_entropy(self.min_entropy);
-
-        let plan = match self.bin_qualities {
-            Some(count) => plan.quality_bin(count),
-            None => plan,
         };
 
         plan.orphan_policy(OrphanPolicy::DropPair).compile()
@@ -448,14 +527,25 @@ impl RunContext<SingleEnd> {
             let Some(record) = admission.single(&parsed_record, &mut observer)? else {
                 continue;
             };
-            arena.reset();
-
-            let outcome = plan.execute(record, &mut arena, &mut observer)?;
-            output.write_outcome(&outcome, &mut observer)?;
+            if config.sorting.is_some() {
+                plan.ingest(
+                    ActiveUnit::Single(record),
+                    &mut observer,
+                    &mut |outcome, observer| output.write_outcome(&outcome, observer),
+                )?;
+            } else {
+                arena.reset();
+                let outcome = plan.execute(record, &mut arena, &mut observer)?;
+                output.write_outcome(&outcome, &mut observer)?;
+            }
 
             progress.maybe_report(&observer);
         }
 
+        let counts = plan.finish(&mut observer, &mut |outcome, observer| {
+            output.write_outcome(&outcome, observer)
+        })?;
+        config.record_sort_completion(&counts, false, &mut observer)?;
         progress.finish();
         let output_result = output.finish();
         let report_result = observer.finish_invalid_input_report();
@@ -725,9 +815,19 @@ impl RunContext<PairedEnd> {
                                 continue;
                             };
 
-                            arena.reset();
-                            let outcome = plan.execute(pair, &mut arena, &mut observer)?;
-                            output.write_outcome(&outcome, &mut observer)?;
+                            if config.sorting.is_some() {
+                                plan.ingest(
+                                    ActiveUnit::Pair(pair),
+                                    &mut observer,
+                                    &mut |outcome, observer| {
+                                        output.write_outcome(&outcome, observer)
+                                    },
+                                )?;
+                            } else {
+                                arena.reset();
+                                let outcome = plan.execute(pair, &mut arena, &mut observer)?;
+                                output.write_outcome(&outcome, &mut observer)?;
+                            }
                             progress.maybe_report(&observer);
                         }
                         (None, None) => break,
@@ -862,14 +962,26 @@ impl RunContext<PairedEnd> {
                         continue;
                     };
 
-                    arena.reset();
-                    let outcome = plan.execute(pair, &mut arena, &mut observer)?;
-                    output.write_outcome(&outcome, &mut observer)?;
+                    if config.sorting.is_some() {
+                        plan.ingest(
+                            ActiveUnit::Pair(pair),
+                            &mut observer,
+                            &mut |outcome, observer| output.write_outcome(&outcome, observer),
+                        )?;
+                    } else {
+                        arena.reset();
+                        let outcome = plan.execute(pair, &mut arena, &mut observer)?;
+                        output.write_outcome(&outcome, &mut observer)?;
+                    }
                     progress.maybe_report(&observer);
                 }
             }
         }
 
+        let counts = plan.finish(&mut observer, &mut |outcome, observer| {
+            output.write_outcome(&outcome, observer)
+        })?;
+        config.record_sort_completion(&counts, true, &mut observer)?;
         progress.finish();
         let output_result = output.finish();
         let report_result = observer.finish_invalid_input_report();
@@ -1351,10 +1463,11 @@ fn run_observer(config: &RunConfig, source_label: String) -> Result<RunObserver>
 mod tests {
     use std::{
         error::Error as _,
-        fs::File,
-        io::{self, Cursor, Write as _},
+        fs::{self, File},
+        io::{self, Cursor, Read, Write as _},
         marker::PhantomData,
         path::{Path, PathBuf},
+        process::ExitCode,
     };
 
     use color_eyre::{Result, eyre::bail};
@@ -1372,17 +1485,20 @@ mod tests {
         error::{
             EnaContentProblem, IndeterminateInputError, IoError, MalformedInputError, RunError,
         },
+        filter::MinLengthFilter,
         observer::{InvalidInputEvent, InvalidInputReport, RunObserver},
         output::{
             InterleavedOutput, OutputArgs, OutputEncoding, OutputFormat, PairedRecordOutput,
-            SingleOutput, SingleRecordOutput, StreamSink,
+            SingleOutput, SingleRecordOutput, StreamSink, UnitOutput,
         },
-        record::{MateSide, RecordView},
+        plan::{ActiveUnit, BuildPlan, ExecutionOutcome, Logical, Plan, ReadSetStats},
+        record::{MateSide, RecordPair, RecordView},
+        sort::SortConfig,
     };
 
     use super::{
         InputOrigin, PairedEnd, PairedEndContext, PairedSource, RecordAdmission, RunConfig,
-        SingleEnd, SingleSource, single_parser_failure,
+        SingleEnd, SingleEndContext, SingleSource, single_parser_failure,
     };
 
     fn single_output_for_vec(format: OutputFormat) -> SingleOutput<StreamSink<Vec<u8>>> {
@@ -1417,6 +1533,7 @@ mod tests {
             adapter_preset: AdapterPreset::None,
             merge_pairs: false,
             passthrough: false,
+            sorting: crate::cli::SortArgs::default(),
             merge_min_overlap: 10,
             merge_max_mismatch_rate: 0.2,
             merge_min_correction_delta_q: 0,
@@ -2133,6 +2250,199 @@ mod tests {
                 Some(&1)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dedup_boundary_counts_exclude_downstream_single_read_rejections() -> Result<()> {
+        let mut cli = test_cli();
+        cli.sorting.dedup = true;
+        let config = RunConfig::try_from(&cli)?;
+        let mut plan = Plan::<Logical>::new()
+            .min_length(1)
+            .read_set_transform(SortConfig {
+                paired: false,
+                dedup: true,
+                memory_budget: 1_048_576,
+                temp_dir: None,
+            })
+            .min_length(3)
+            .compile()?;
+        let mut observer = RunObserver::new("boundary test".to_owned());
+        let mut emitted = Vec::new();
+        let mut terminal = |outcome: ExecutionOutcome<'_>, observer: &mut RunObserver| {
+            for record in outcome.emitted() {
+                observer.record_emitted(record.sequence().len());
+                emitted.push(record.sequence().to_vec());
+            }
+            Ok(())
+        };
+        for sequence in [b"AAA".as_slice(), b"AAA", b"CCC", b"G"] {
+            observer.record_seen(sequence.len());
+            let quality = vec![b'I'; sequence.len()];
+            plan.ingest(
+                ActiveUnit::Single(RecordView::new(b"read", sequence, &quality)),
+                &mut observer,
+                &mut terminal,
+            )?;
+        }
+        let counts = plan.finish(&mut observer, &mut terminal)?;
+        assert_eq!(
+            counts,
+            [ReadSetStats {
+                ingested: 4,
+                emitted: 3
+            }]
+        );
+        assert_eq!(emitted, [b"AAA".to_vec(), b"CCC".to_vec()]);
+        assert_eq!(observer.reads_rejected, 1);
+        config.record_sort_completion(&counts, false, &mut observer)?;
+        assert_eq!(observer.reads_seen, 4);
+        assert_eq!(observer.reads_emitted, 2);
+        assert_eq!(observer.reads_rejected, 2);
+        assert_eq!(observer.rejection_counts["too_short"], 1);
+        assert_eq!(observer.rejection_counts["duplicate"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dedup_boundary_counts_exclude_downstream_pair_rejections() -> Result<()> {
+        let temp = tempdir()?;
+        let output_path = temp.path().join("pairs.fastq");
+        let mut output = OutputArgs::new(
+            OutputFormat::Fastq,
+            Some(OutputEncoding::Plain),
+            Some(output_path.clone()),
+            None,
+            None,
+        )
+        .resolve_paired()?;
+        let mut cli = test_cli();
+        cli.sorting.dedup = true;
+        let config = RunConfig::try_from(&cli)?;
+        let mut plan = Plan::<Logical>::new()
+            .min_length(1)
+            .read_set_transform(SortConfig {
+                paired: true,
+                dedup: true,
+                memory_budget: 1_048_576,
+                temp_dir: None,
+            })
+            .min_length(3)
+            .compile()?;
+        let mut observer = RunObserver::new("pair boundary test".to_owned());
+        let mut terminal = |outcome: ExecutionOutcome<'_>, observer: &mut RunObserver| {
+            output.write_outcome(&outcome, observer)
+        };
+        for (left, right) in [("AAA", "CCC"), ("AAA", "CCC"), ("CCC", "GGG"), ("A", "C")] {
+            let quality = vec![b'I'; left.len()];
+            let pair = RecordPair::from_preserved_mates(
+                RecordView::new(b"read/1", left.as_bytes(), &quality),
+                RecordView::new(b"read/2", right.as_bytes(), &quality),
+            );
+            observer.pairs_seen += 1;
+            observer.record_seen(left.len());
+            observer.record_seen(right.len());
+            plan.ingest(ActiveUnit::Pair(pair), &mut observer, &mut terminal)?;
+        }
+        let counts = plan.finish(&mut observer, &mut terminal)?;
+        assert_eq!(
+            counts,
+            [ReadSetStats {
+                ingested: 4,
+                emitted: 3
+            }]
+        );
+        assert_eq!(observer.pairs_rejected, 1);
+        config.record_sort_completion(&counts, true, &mut observer)?;
+        assert_eq!(observer.reads_seen, 8);
+        assert_eq!(observer.reads_emitted, 4);
+        assert_eq!(observer.reads_rejected, 4);
+        assert_eq!(observer.reads_suppressed, 0);
+        assert_eq!(observer.pairs_emitted, 2);
+        assert_eq!(observer.pairs_rejected, 2);
+        assert_eq!(observer.rejection_counts["too_short"], 2);
+        assert_eq!(observer.rejection_counts["duplicate"], 2);
+        output.finish()?;
+        assert_eq!(fs::read(output_path)?, b"@read/1\nAAA\n+\nIII\n@read/2\nCCC\n+\nIII\n@read/1\nCCC\n+\nIII\n@read/2\nGGG\n+\nIII\n");
+        Ok(())
+    }
+
+    struct SimulatedLateEnaFailure {
+        prefix: Cursor<Vec<u8>>,
+        spill_dir: PathBuf,
+    }
+
+    impl Read for SimulatedLateEnaFailure {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            let count = self.prefix.read(buffer)?;
+            if count != 0 {
+                return Ok(count);
+            }
+            assert!(
+                fs::read_dir(&self.spill_dir)?.next().is_some(),
+                "the simulated late failure must happen after an actual spill"
+            );
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ENA compressed MD5 mismatch",
+            ))
+        }
+    }
+
+    #[test]
+    fn simulated_late_ena_reader_failure_aborts_sort_without_draining_or_summary() -> Result<()> {
+        // This is a pipeline abort test, not a network or checksum-verification test.
+        let temp = tempdir()?;
+        let spill_dir = temp.path().join("spill");
+        let output_path = temp.path().join("output.fastq");
+        let summary_path = temp.path().join("summary.json");
+        fs::create_dir(&spill_dir)?;
+        let sequence = "A".repeat(2048);
+        let quality = "I".repeat(2048);
+        let mut prefix = Vec::new();
+        for index in 0..600 {
+            writeln!(prefix, "@read-{index}\n{sequence}\n+\n{quality}")?;
+        }
+        let mut cli = test_cli();
+        cli.passthrough = true;
+        cli.sorting.sort = true;
+        cli.sorting.sort_memory_mib = Some(1);
+        cli.sorting.sort_temp_dir = Some(spill_dir.clone());
+        cli.summary = Some(summary_path.clone());
+        let config = RunConfig::try_from(&cli)?;
+        let output = OutputArgs::new(
+            OutputFormat::Fastq,
+            Some(OutputEncoding::Plain),
+            Some(output_path.clone()),
+            None,
+            None,
+        )
+        .resolve_single()?;
+        let error = SingleEndContext {
+            source: SingleSource::Ena {
+                accession: Accession::new("SRR35939766")?,
+            },
+            readers: Box::new(SimulatedLateEnaFailure {
+                prefix: Cursor::new(prefix),
+                spill_dir: spill_dir.clone(),
+            }),
+            output,
+            _layout: PhantomData,
+        }
+        .run(&config, &cli.ui_policy())
+        .expect_err("simulated integrity failure must abort");
+        assert_eq!(error.exit_code(), ExitCode::from(75));
+        assert!(
+            matches!(&error, RunError::IndeterminateInput(IndeterminateInputError::Parser { reads_seen, .. }) if *reads_seen > 0)
+        );
+        assert!(format!("{error:?}").contains("ENA compressed MD5 mismatch"));
+        assert_eq!(fs::metadata(output_path)?.len(), 0);
+        assert!(!summary_path.exists());
+        assert_eq!(fs::read_dir(spill_dir)?.count(), 0);
         Ok(())
     }
 

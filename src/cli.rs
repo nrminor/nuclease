@@ -7,7 +7,7 @@ use std::{
 };
 
 use clap::{
-    ArgAction, ArgGroup, Parser, ValueEnum,
+    ArgAction, ArgGroup, Args, Parser, ValueEnum,
     builder::{
         RangedU64ValueParser, Styles,
         styling::{AnsiColor, Effects},
@@ -127,6 +127,7 @@ impl fmt::Display for AdmissionPolicy {
         .required(true)
         .args(["ena", "input", "in1"])
 ))]
+#[command(group(ArgGroup::new("set_operations").multiple(true).args(["sort", "dedup"]))) ]
 pub struct Cli {
     /// Enrichment source: a Deacon index or FASTA/FASTQ reference (optionally compressed).
     #[arg(long, conflicts_with = "passthrough", help_heading = "Selection")]
@@ -311,6 +312,10 @@ and verifies files that are read to completion. Use -v to show reconnects."
     )]
     pub passthrough: bool,
 
+    /// Whole-read-set sorting and resource controls.
+    #[command(flatten)]
+    pub sorting: SortArgs,
+
     /// Minimum overlap length required before paired reads can merge.
     #[arg(
         long,
@@ -430,6 +435,57 @@ and verifies files that are read to completion. Use -v to show reconnects."
     /// Reduce logs and reporting (`-q` = ERROR only, `-qq` = no logs or summary, `-qqq` = fully silent).
     #[arg(short = 'q', long = "quiet", action = ArgAction::Count, help_heading = "Execution")]
     pub quiet: u8,
+}
+
+/// Explicit whole-read-set operations and their resource overrides.
+#[derive(Clone, Debug, Default, Args)]
+pub struct SortArgs {
+    /// Sort sequences after preprocessing without removing duplicates.
+    // TEMPORARY UPSTREAM LIMITATION: merging can produce singles mixed with complete pairs.
+    // Remove the merge conflict when upstream support for that stream is integrated,
+    // including singles produced by merging: https://github.com/nrminor/spillover/issues/15
+    #[arg(
+        long,
+        conflicts_with = "merge_pairs",
+        help_heading = "Sorting",
+        long_help = "Sort post-preprocessing reads using Spillover's accelerated sequence order, keeping complete pairs together. Preserves duplicates. This is not a read-name, coordinate, or raw-byte lexicographic sort. With --passthrough, skip ordinary preprocessing but still sort."
+    )]
+    pub sort: bool,
+
+    /// Sort and remove exact-sequence duplicates, retaining the first sorted representative.
+    #[arg(
+        long,
+        conflicts_with = "merge_pairs",
+        help_heading = "Sorting",
+        long_help = "Sort and remove exact sequence-byte duplicates after preprocessing. Pair identity uses the ordered R1 and R2 sequences. Names and qualities do not define duplicates. Retains the first sorted complete representative, not necessarily the first input or highest quality. Implies sorting; combining with --sort adds no extra pass. With --passthrough, skip ordinary preprocessing but still deduplicate."
+    )]
+    pub dedup: bool,
+
+    /// Modeled sorting memory budget in MiB (default 1024), not a process-RSS cap.
+    #[arg(long, requires = "set_operations", value_parser = parse_sort_memory_mib,
+        help_heading = "Sorting", value_name = "MIB")]
+    pub sort_memory_mib: Option<usize>,
+
+    /// Directory for sorting spill files (default: upstream temporary directory).
+    #[arg(
+        long,
+        requires = "set_operations",
+        help_heading = "Sorting",
+        value_name = "PATH"
+    )]
+    pub sort_temp_dir: Option<PathBuf>,
+}
+
+fn parse_sort_memory_mib(value: &str) -> std::result::Result<usize, String> {
+    let mib = value
+        .parse::<usize>()
+        .map_err(|_| "sorting memory must be a positive integer in MiB".to_owned())?;
+    if mib == 0 || mib.checked_mul(1024 * 1024).is_none() {
+        return Err(
+            "sorting memory must be positive and fit in the platform byte limit".to_owned(),
+        );
+    }
+    Ok(mib)
 }
 
 /// Abstract ingress choice selected by the user before opening concrete readers.
@@ -580,6 +636,7 @@ mod tests {
             adapter_preset: AdapterPreset::None,
             merge_pairs: false,
             passthrough: false,
+            sorting: super::SortArgs::default(),
             merge_min_overlap: 10,
             merge_max_mismatch_rate: 0.2,
             merge_min_correction_delta_q: 0,
@@ -612,6 +669,71 @@ mod tests {
     }
 
     #[test]
+    fn sorting_flags_are_explicit_and_resource_overrides_require_them() {
+        let ordinary = Cli::try_parse_from(["nuclease", "--in", "reads.fastq"])
+            .expect("ordinary invocation parses");
+        assert!(!ordinary.sorting.sort && !ordinary.sorting.dedup);
+        assert_eq!(ordinary.sorting.sort_memory_mib, None);
+
+        for flag in ["--sort", "--dedup"] {
+            let cli = Cli::try_parse_from([
+                "nuclease",
+                "--in",
+                "reads.fastq",
+                flag,
+                "--sort-memory-mib",
+                "2048",
+                "--sort-temp-dir",
+                "/scratch",
+            ])
+            .expect("either set operation permits resource overrides");
+            assert_eq!(cli.sorting.sort_memory_mib, Some(2048));
+        }
+        assert!(
+            Cli::try_parse_from(["nuclease", "--in", "reads.fastq", "--sort", "--dedup",]).is_ok()
+        );
+        for args in [
+            ["--sort-memory-mib", "1024"],
+            ["--sort-temp-dir", "/scratch"],
+        ] {
+            assert!(
+                Cli::try_parse_from(["nuclease", "--in", "reads.fastq", args[0], args[1],])
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn sorting_rejects_invalid_budgets_and_merging() {
+        for budget in ["0", "-1", "1.5", "1GiB", "18446744073709551615"] {
+            assert!(
+                Cli::try_parse_from([
+                    "nuclease",
+                    "--in",
+                    "reads.fastq",
+                    "--sort",
+                    "--sort-memory-mib",
+                    budget,
+                ])
+                .is_err()
+            );
+        }
+        for flag in ["--sort", "--dedup"] {
+            assert!(
+                Cli::try_parse_from([
+                    "nuclease",
+                    "--in",
+                    "reads.fastq",
+                    "--paired",
+                    "--merge-pairs",
+                    flag,
+                ])
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn ingress_returns_ena_variant_for_accession_input() -> Result<()> {
         let cli = Cli {
             index_kmer_length: None,
@@ -637,6 +759,7 @@ mod tests {
             adapter_preset: AdapterPreset::None,
             merge_pairs: false,
             passthrough: false,
+            sorting: super::SortArgs::default(),
             merge_min_overlap: 10,
             merge_max_mismatch_rate: 0.2,
             merge_min_correction_delta_q: 0,
@@ -684,6 +807,7 @@ mod tests {
             adapter_preset: AdapterPreset::None,
             merge_pairs: false,
             passthrough: false,
+            sorting: super::SortArgs::default(),
             merge_min_overlap: 10,
             merge_max_mismatch_rate: 0.2,
             merge_min_correction_delta_q: 0,

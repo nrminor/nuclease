@@ -12,7 +12,7 @@ use serde::{Serialize, Serializer, ser::SerializeStruct};
 
 use crate::{
     cli::AdmissionPolicy,
-    error::{self, IoError, PairConstructionError, ReportWriteError, Result},
+    error::{self, InternalError, IoError, PairConstructionError, ReportWriteError, Result},
     record::MateSide,
 };
 
@@ -473,6 +473,38 @@ impl RunObserver {
         self.pairs_rejected += 1;
     }
 
+    /// Commit duplicate removals after a successful, fully drained deduplication stage.
+    pub(crate) fn record_duplicates(&mut self, units: u64, paired: bool) -> Result<()> {
+        if units == 0 {
+            return Ok(());
+        }
+        let overflow = || InternalError::PlanInvariant {
+            detail: "duplicate rejection count overflow".to_owned(),
+        };
+        let reads = units
+            .checked_mul(if paired { 2 } else { 1 })
+            .ok_or_else(overflow)?;
+        let reads_rejected = self
+            .reads_rejected
+            .checked_add(reads)
+            .ok_or_else(overflow)?;
+        let pairs_rejected = self
+            .pairs_rejected
+            .checked_add(if paired { units } else { 0 })
+            .ok_or_else(overflow)?;
+        let reason_count = self
+            .rejection_counts
+            .get("duplicate")
+            .copied()
+            .unwrap_or(0)
+            .checked_add(reads)
+            .ok_or_else(overflow)?;
+        self.reads_rejected = reads_rejected;
+        self.pairs_rejected = pairs_rejected;
+        self.rejection_counts.insert("duplicate", reason_count);
+        Ok(())
+    }
+
     /// Increment the application count for one transform.
     pub fn record_transform(&mut self, code: &'static str) {
         *self.transform_counts.entry(code).or_default() += 1;
@@ -590,6 +622,35 @@ mod tests {
         RunObserver, finalize_invalid_input_report, write_invalid_input_event_to,
     };
     use crate::error::{self, IoError, ReportWriteError, RunError};
+
+    #[test]
+    fn duplicate_accounting_counts_units_without_suppressing_mates() {
+        let mut observer = RunObserver::new("test".to_owned());
+        observer.record_duplicates(0, true).expect("zero removals");
+        assert!(observer.rejection_counts.is_empty());
+        observer.record_duplicates(2, false).expect("two singles");
+        observer.record_duplicates(3, true).expect("three pairs");
+        assert_eq!(observer.reads_rejected, 8);
+        assert_eq!(observer.pairs_rejected, 3);
+        assert_eq!(observer.rejection_counts["duplicate"], 8);
+        assert_eq!(observer.reads_suppressed, 0);
+    }
+
+    #[test]
+    fn duplicate_accounting_overflow_leaves_all_counters_unchanged() {
+        let mut observer = RunObserver::new("test".to_owned());
+        observer
+            .record_duplicates(1, false)
+            .expect("initial removal");
+        observer.pairs_rejected = u64::MAX;
+        assert!(observer.record_duplicates(1, true).is_err());
+        assert_eq!(observer.reads_rejected, 1);
+        assert_eq!(observer.pairs_rejected, u64::MAX);
+        assert_eq!(observer.rejection_counts["duplicate"], 1);
+        assert!(observer.record_duplicates(u64::MAX, true).is_err());
+        assert_eq!(observer.reads_rejected, 1);
+        assert_eq!(observer.rejection_counts["duplicate"], 1);
+    }
 
     #[derive(Debug)]
     struct FailingWriter {

@@ -110,9 +110,28 @@ nuclease --in reads.fastq.gz --enrich-index targets.fa.gz.k31.w15.idx > selected
 
 Saving requires a reference source and never replaces an existing destination. Saved indexes cannot share destinations with other run outputs. Publication occurs only after serialization completes; save failures stop the run before read outputs open. Completed indexes survive later failures. Temporary staging files are cleaned up on ordinary errors, but forced termination may leave staging files; power-loss durability is not guaranteed. Preparation is sequential, and construction memory grows with distinct minimizers and the largest reference record; it is not capped by a fixed buffer size.
 
+### Sequence sorting and deduplication
+
+Use `--sort` to reorder the reads surviving preprocessing without removing duplicates. Use `--dedup` to sort and remove exact sequence-byte duplicates; it does not require `--sort`. Supplying both flags performs the same operation as `--dedup`, without another sorting pass.
+
+```bash
+nuclease --in reads.fastq.gz --sort --out sorted.fastq.gz
+nuclease --in1 reads_1.fastq.gz --in2 reads_2.fastq.gz --dedup \
+  --sort-memory-mib 2048 --sort-temp-dir /scratch \
+  --out1 unique_1.fastq.gz --out2 unique_2.fastq.gz
+```
+
+Spillover supplies the external sorting and adjacent deduplication. Its accelerated sequence order compares a packed sequence prefix followed by full-record refinements; pairs are keyed from R1 and always move together. This is not coordinate sorting, read-name sorting, or guaranteed raw-byte lexicographic sorting. Packing affects comparison, not the emitted sequence bytes.
+
+Duplicate identity ignores names and qualities: one exact sequence for singles, or the ordered `(R1 sequence, R2 sequence)` for pairs. There is no case folding, reverse-complement equivalence, mate swapping, or UMI/PCR duplicate inference. The first sorted complete representative survives, not necessarily the first input or the highest-quality record. Input order and equal-key stability are not preserved. Trimming and filtering happen before sorting and deduplication, so trimming can create duplicates. Duplicate removals appear under the `duplicate` rejection reason; removing a complete pair contributes two rejected reads and one rejected pair, not a suppressed mate.
+
+The default modeled sorting budget is 1024 MiB. `--sort-memory-mib` accepts a positive integer and is **not a process-RSS cap**: parser/output buffers, merge cursors, retained capacity, and oversized records can add memory beyond it. `--sort-temp-dir` selects the spill directory; otherwise Spillover chooses the default temporary location. Both overrides require `--sort` or `--dedup`. Neither is a disk-space limit or crash-recovery guarantee. Sorting delays output until input has been consumed; temporary-file and downstream failures remain fatal, and partial output from a failed run is not complete.
+
+Sorting and deduplication currently accept homogeneous singles or complete pairs. They reject `--merge-pairs` before opening input/output because partial merging can mix singles and pairs. This temporary restriction will be removed when suitable [upstream mixed-unit support](https://github.com/nrminor/spillover/issues/15) is integrated, including merged singles.
+
 ### Input and output behavior
 
-Use `-p`/`--passthrough` to parse and validate input while emitting reads without filters or transforms. Passthrough output is produced by nuclease's normal FASTQ writer rather than copied byte-for-byte from the input, and it cannot be combined with `--merge-pairs` or Deacon selection.
+Use `-p`/`--passthrough` to parse and validate input without ordinary preprocessing filters or transforms. Explicit `--sort` or `--dedup` still runs when requested. Passthrough output is produced by nuclease's normal FASTQ writer rather than copied byte-for-byte from the input, and it cannot be combined with `--merge-pairs` or Deacon selection.
 
 For paired-end input, the CLI currently uses the `DropPair` orphan policy during paired processing: if one mate is rejected, the surviving mate is suppressed rather than emitted. With `--merge-pairs`, successfully merged pairs become single records and continue through the rest of the pipeline as single records. Pairs that cannot be merged continue through paired processing as the original mate pair. Because a merge-enabled run may contain a mix of merged single records and unmerged pairs, `--merge-pairs` requires paired input and single-stream output rather than split `--out1`/`--out2` files. The execution engine also has an internal `EmitOrphan` policy, but orphan emission is not exposed as a supported CLI/output mode yet. Open an issue if you'd like that prioritized!
 
@@ -361,12 +380,77 @@ In both cases, the following steps are all that's needed to do new things in `nu
 4. Implement `PrepareExecutionStep` to create a fresh worker for each compilation.
 5. Package the struct in a trait and blanket implement it for all plans.
 
+### Extending nuclease with read-set operations
+
+Read-set operations are the advanced extension point for work that retains, reorders, or emits groups of units. A stateful filter that decides immediately about the current read or pair can still use the simpler per-unit interfaces above. These are internal extension interfaces, not a published library API.
+
+The authoring model stays the same: put reusable configuration in a definition, implement `PrepareExecutionStep<dyn ReadSetTransform>` to create a fresh owned worker, and insert it with `.read_set_transform(definition)`. Compilation preserves surrounding per-unit chains and prepares independent workers for each execution. See [`SortConfig` and its worker](src/sort.rs) for a complete implementation using upstream storage rather than a local sorting engine.
+
+```rust
+trait ReadSetTransform: Send + 'static {
+    fn code(&self) -> &'static str;
+
+    fn ingest(
+        &mut self,
+        unit: ActiveUnit<'_>,
+        downstream: &mut dyn ActiveUnitSink,
+    ) -> Result<()>;
+
+    fn finish(
+        self: Box<Self>,
+        downstream: &mut dyn ActiveUnitSink,
+    ) -> Result<()>;
+}
+```
+
+For a block-reversal operation, the definition and worker would connect like this. This is a lifecycle sketch: `ReverseBlocks`, `ReverseWorker`, and their bounded storage helpers are illustrative operation-owned types, not additional nuclease interfaces.
+
+```rust
+impl PrepareExecutionStep<dyn ReadSetTransform> for ReverseBlocks {
+    fn prepare(&self) -> Result<Box<dyn ReadSetTransform>> {
+        Ok(Box::new(ReverseWorker::new(self.max_units, self.max_bytes)?))
+    }
+}
+
+impl ReadSetTransform for ReverseWorker {
+    fn code(&self) -> &'static str { "reverse_blocks" }
+
+    fn ingest(&mut self, unit: ActiveUnit<'_>, downstream: &mut dyn ActiveUnitSink)
+        -> Result<()>
+    {
+        self.reject_oversized_unit(unit)?;
+        if self.would_exceed_limit(unit) {
+            self.emit_block_reversed(downstream)?;
+        }
+        self.store_owned(unit)?;
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>, downstream: &mut dyn ActiveUnitSink) -> Result<()> {
+        let mut worker = *self;
+        worker.emit_block_reversed(downstream)
+    }
+}
+```
+
+Here, `emit_block_reversed` lends each stored unit to `downstream.emit_unit(view)?`, then releases its storage. Neither the buffer nor that helper is shared between compilations.
+
+`ingest` receives a borrowed single or complete pair. Process it synchronously, or own its data before returning; never retain parser or transform-arena views. Keep stored pairs atomic and preserve provenance. Bound retained storage or use a spilling implementation. The built-in sorting worker accepts a homogeneous single-source stream; it rejects mixed provenance instead of losing it.
+
+Emit through `downstream.emit_unit(unit)` during ingestion or completion. That sink runs the remaining plan, including later filters and set operations; it is not a direct file writer. It consumes each view synchronously, so an emitted record's storage can be reused after the call returns. Always propagate its errors. For example, a bounded block-reversal operation can emit complete blocks during ingestion and the last partial block at EOF; a global sorter emits only at completion.
+
+The runner finishes workers in plan order only after verified input exhaustion: A's `finish` may feed B's `ingest`, then B's `finish` runs. Consuming `self: Box<Self>` makes a worker one-shot; compile the reusable definition again for another run. Errors abort execution and drop retained resources without semantic draining. `Drop` is cleanup, not another opportunity to emit. Output flushing and report finalization are separate fallible steps.
+
+The runner returns successful ingestion/emission counts for each set boundary only after complete successful finalization. Counted emissions precede downstream filtering. These are not general rejection events: only an operation known to remove units without changing their cardinality, such as exact deduplication, can interpret their difference as removals. Ordinary filter rejection outcomes retain their existing reporting path.
+
+The runtime plan boxes each prepared worker once and dispatches ingestion and emission dynamically. That representation permits new operation types without editing a closed operation catalog and matches ordinary runtime steps. It does not allocate a new worker or sink for every read. The runner owns per-chain scratch storage and reborrows the observer sequentially; operation authors do not manage those lifetimes or create another executor.
+
 ### Roadmap
 
 If you're guessing I have plans to make use of this extensibility, you'd be right! These plans currently include:
 
 - [x] Enrichment and depletion with [Deacon](https://github.com/bede/deacon).
 - [x] Support for paired-read overlap merging.
-- [ ] Support for memory-frugal sorting of reads by sequence homology to improve compression.
+- [x] Spill-backed sequence sorting and explicit exact-sequence deduplication.
 - [ ] More adapter trimming support.
 - [ ] Read demultiplexing.
