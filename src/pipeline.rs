@@ -23,10 +23,7 @@ use crate::{
     observer::{InvalidInputEvent, InvalidInputReport, RunObserver},
     output::{OutputArgs, PairedOutputHandle, SingleOutputHandle},
     pair_merge::MergePairsTransform,
-    plan::{
-        ActiveUnit, BuildPlan, Execute, Execution, Logical, OrphanPolicy, Plan, ReadSetStats,
-        TransformArena, UnitOutput,
-    },
+    plan::{ActiveUnit, BuildPlan, ExecutablePlan, Execute, OrphanPolicy, Plan, ReadSetStats},
     progress::ProgressReporter,
     quality::{QualityBinCount, QualityBinTransform, QualityTrimTransform},
     record::{InputSource, LeftMate, MateRecord, MateSide, RecordPair, RecordView, RightMate},
@@ -342,10 +339,10 @@ impl RunConfig {
         Ok(())
     }
 
-    fn build_plan(&self, layout: RunLayout) -> Result<Plan<Execution>> {
+    fn build(&self, layout: RunLayout) -> Result<ExecutablePlan> {
         self.validate_layout(layout)?;
 
-        let plan = Plan::<Logical>::new();
+        let plan = Plan::new();
         let plan = if self.passthrough {
             plan
         } else {
@@ -391,7 +388,7 @@ impl RunConfig {
             plan
         };
 
-        plan.orphan_policy(OrphanPolicy::DropPair).compile()
+        plan.orphan_policy(OrphanPolicy::DropPair).build()
     }
 }
 
@@ -487,9 +484,7 @@ impl RunContext<SingleEnd> {
             mut output,
             _layout,
         } = self;
-        let mut plan = config.build_plan(RunLayout::Single)?;
-
-        let mut arena = TransformArena::new();
+        let mut plan = config.build(RunLayout::Single)?;
         let mut observer = run_observer(config, source.input_label())?;
         // build out the mutable state needed to run the application loop
         let mut parser = parse_fastx_reader(reader).map_err(|source_error| {
@@ -527,13 +522,7 @@ impl RunContext<SingleEnd> {
             let Some(record) = admission.single(&parsed_record, &mut observer)? else {
                 continue;
             };
-            if config.sorting.is_some() {
-                plan.ingest(ActiveUnit::Single(record), &mut observer, &mut output)?;
-            } else {
-                arena.reset();
-                let outcome = plan.execute(record, &mut arena, &mut observer)?;
-                output.write_outcome(&outcome, &mut observer)?;
-            }
+            plan.execute(ActiveUnit::Single(record), &mut observer, &mut output)?;
 
             progress.maybe_report(&observer);
         }
@@ -631,8 +620,7 @@ impl RunContext<PairedEnd> {
             mut output,
             _layout,
         } = self;
-        let mut plan = config.build_plan(RunLayout::Paired)?;
-        let mut arena = TransformArena::new();
+        let mut plan = config.build(RunLayout::Paired)?;
         let mut observer = run_observer(config, source.input_label())?;
         let mut progress = ProgressReporter::new(ui.progress_mode, config.progress_every);
         let started_at = Instant::now();
@@ -809,13 +797,7 @@ impl RunContext<PairedEnd> {
                                 continue;
                             };
 
-                            if config.sorting.is_some() {
-                                plan.ingest(ActiveUnit::Pair(pair), &mut observer, &mut output)?;
-                            } else {
-                                arena.reset();
-                                let outcome = plan.execute(pair, &mut arena, &mut observer)?;
-                                output.write_outcome(&outcome, &mut observer)?;
-                            }
+                            plan.execute(ActiveUnit::Pair(pair), &mut observer, &mut output)?;
                             progress.maybe_report(&observer);
                         }
                         (None, None) => break,
@@ -950,13 +932,7 @@ impl RunContext<PairedEnd> {
                         continue;
                     };
 
-                    if config.sorting.is_some() {
-                        plan.ingest(ActiveUnit::Pair(pair), &mut observer, &mut output)?;
-                    } else {
-                        arena.reset();
-                        let outcome = plan.execute(pair, &mut arena, &mut observer)?;
-                        output.write_outcome(&outcome, &mut observer)?;
-                    }
+                    plan.execute(ActiveUnit::Pair(pair), &mut observer, &mut output)?;
                     progress.maybe_report(&observer);
                 }
             }
@@ -1473,7 +1449,7 @@ mod tests {
             InterleavedOutput, OutputArgs, OutputEncoding, OutputFormat, PairedRecordOutput,
             SingleOutput, SingleRecordOutput, StreamSink,
         },
-        plan::{ActiveUnit, BuildPlan, ExecutionOutcome, Logical, Plan, ReadSetStats},
+        plan::{ActiveUnit, BuildPlan, Execute, ExecutionOutcome, Plan, ReadSetStats},
         record::{MateSide, RecordPair, RecordView},
         sort::SortConfig,
     };
@@ -2240,7 +2216,7 @@ mod tests {
         let mut cli = test_cli();
         cli.sorting.dedup = true;
         let config = RunConfig::try_from(&cli)?;
-        let mut plan = Plan::<Logical>::new()
+        let mut plan = Plan::new()
             .min_length(1)
             .read_set_transform(SortConfig {
                 paired: false,
@@ -2249,7 +2225,7 @@ mod tests {
                 temp_dir: None,
             })
             .min_length(3)
-            .compile()?;
+            .build()?;
         let mut observer = RunObserver::new("boundary test".to_owned());
         let mut emitted = Vec::new();
         let mut terminal = |outcome: &ExecutionOutcome<'_>, observer: &mut RunObserver| {
@@ -2262,7 +2238,7 @@ mod tests {
         for sequence in [b"AAA".as_slice(), b"AAA", b"CCC", b"G"] {
             observer.record_seen(sequence.len());
             let quality = vec![b'I'; sequence.len()];
-            plan.ingest(
+            plan.execute(
                 ActiveUnit::Single(RecordView::new(b"read", sequence, &quality)),
                 &mut observer,
                 &mut terminal,
@@ -2302,7 +2278,7 @@ mod tests {
         let mut cli = test_cli();
         cli.sorting.dedup = true;
         let config = RunConfig::try_from(&cli)?;
-        let mut plan = Plan::<Logical>::new()
+        let mut plan = Plan::new()
             .min_length(1)
             .read_set_transform(SortConfig {
                 paired: true,
@@ -2311,7 +2287,7 @@ mod tests {
                 temp_dir: None,
             })
             .min_length(3)
-            .compile()?;
+            .build()?;
         let mut observer = RunObserver::new("pair boundary test".to_owned());
         for (left, right) in [("AAA", "CCC"), ("AAA", "CCC"), ("CCC", "GGG"), ("A", "C")] {
             let quality = vec![b'I'; left.len()];
@@ -2322,7 +2298,7 @@ mod tests {
             observer.pairs_seen += 1;
             observer.record_seen(left.len());
             observer.record_seen(right.len());
-            plan.ingest(ActiveUnit::Pair(pair), &mut observer, &mut output)?;
+            plan.execute(ActiveUnit::Pair(pair), &mut observer, &mut output)?;
         }
         let counts = plan.finish(&mut observer, &mut output)?;
         assert_eq!(

@@ -8,7 +8,7 @@ use proptest::{prelude::*, test_runner::FileFailurePersistence};
 use crate::{
     filter::minimizer::{MinimizerFilter, SelectionPolicy},
     observer::RunObserver,
-    plan::{BuildPlan, Execute, Execution, Logical, OrphanPolicy, Plan, TransformArena},
+    plan::{ActiveUnit, BuildPlan, ExecutablePlan, Execute, ExecutionOutcome, OrphanPolicy, Plan},
     record::{RecordPair, RecordView},
 };
 
@@ -141,7 +141,7 @@ fn write_index(dir: &Path, name: &str, mask: u8) -> PathBuf {
 }
 
 fn check_unit(
-    plan: &mut Plan<Execution>,
+    plan: &mut ExecutablePlan,
     observer: &mut RunObserver,
     settings: &Settings,
     unit: &Unit,
@@ -159,14 +159,12 @@ fn check_unit(
     let keep = expected_keep(settings, unit);
     let cardinality = if right.is_some() { 2_u64 } else { 1 };
     let before = (observer.reads_rejected, observer.reads_suppressed);
-    let mut arena = TransformArena::new();
-    let outcome = if let Some(right) = right {
+    let active = if let Some(right) = right {
         let pair = RecordPair::try_new(left.into(), right.into()).expect("valid generated pair");
-        plan.execute(pair, &mut arena, observer)
+        ActiveUnit::Pair(pair)
     } else {
-        plan.execute(left, &mut arena, observer)
-    }
-    .expect("execute generated unit");
+        ActiveUnit::Single(left)
+    };
     let snapshot = |record: RecordView<'_>| {
         (
             record.header().to_vec(),
@@ -182,12 +180,23 @@ fn check_unit(
     } else {
         Vec::new()
     };
-    assert_eq!(
-        outcome.emitted().map(snapshot).collect::<Vec<_>>(),
-        expected,
-        "{settings:?}: {unit:?}",
-    );
-    assert_eq!(outcome.rejection_count(), usize::from(!keep), "{unit:?}");
+    let mut seen = false;
+    plan.execute(
+        active,
+        observer,
+        &mut |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+            seen = true;
+            assert_eq!(
+                outcome.emitted().map(snapshot).collect::<Vec<_>>(),
+                expected,
+                "{settings:?}: {unit:?}",
+            );
+            assert_eq!(outcome.rejection_count(), usize::from(!keep), "{unit:?}");
+            Ok(())
+        },
+    )
+    .expect("execute generated unit");
+    assert!(seen);
     assert_eq!(
         observer.reads_rejected - before.0,
         if keep { 0 } else { cardinality },
@@ -212,13 +221,13 @@ fn check_history(settings: &Settings, history: &[Unit]) {
         .policy(settings.policy)
         .build(&[])
         .expect("load generated indexes");
-    let recipe = Plan::<Logical>::new().orphan_policy(settings.orphan_policy);
+    let recipe = Plan::new().orphan_policy(settings.orphan_policy);
     let recipe = match selection {
         Some(selection) => recipe.step(selection),
         None => recipe,
     };
-    let mut first = recipe.compile().expect("first independent worker");
-    let mut second = recipe.compile().expect("second independent worker");
+    let mut first = recipe.build().expect("first independent worker");
+    let mut second = recipe.build().expect("second independent worker");
     drop(recipe);
     let mut first_observer = RunObserver::new("forward".to_owned());
     let mut second_observer = RunObserver::new("reverse".to_owned());

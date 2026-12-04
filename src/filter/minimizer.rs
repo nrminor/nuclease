@@ -393,7 +393,7 @@ mod tests {
     use crate::{
         error::{Result, RunError, UsageError, constructors},
         observer::RunObserver,
-        plan::{BuildPlan, Execute, Logical, OrphanPolicy, Plan, TransformArena},
+        plan::{ActiveUnit, BuildPlan, Execute, ExecutionOutcome, OrphanPolicy, Plan},
         record::{RecordPair, RecordView},
     };
     use deacon::{Index, MinimizerVec};
@@ -521,20 +521,21 @@ mod tests {
             .expect("raw")
             .expect("filter");
         for filter in [built, raw] {
-            let mut plan = Plan::<Logical>::new()
-                .step(filter)
-                .compile()
-                .expect("compile");
+            let mut plan = Plan::new().step(filter).build().expect("build");
             let record = RecordView::new(b"read", b"AAA", b"III");
-            let mut arena = TransformArena::new();
             let mut observer = RunObserver::new("test".to_owned());
-            assert_eq!(
-                plan.execute(record, &mut arena, &mut observer)
-                    .expect("execute")
-                    .emitted()
-                    .count(),
-                0
-            );
+            let mut seen = false;
+            plan.execute(
+                ActiveUnit::Single(record),
+                &mut observer,
+                &mut |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+                    seen = true;
+                    assert_eq!(outcome.emitted().count(), 0);
+                    Ok(())
+                },
+            )
+            .expect("execute");
+            assert!(seen);
         }
         let missing = dir.path().join("missing");
         for result in [
@@ -563,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_truth_table_and_independent_compilations() {
+    fn selection_truth_table_and_independent_builds() {
         let dir = tempfile::tempdir().expect("tempdir");
         let enrich = index(dir.path(), "enrich", vec![0]);
         let deplete = index(dir.path(), "deplete", vec![21]);
@@ -581,12 +582,12 @@ mod tests {
                     .build(&[])
                     .expect("load");
                 let recipe = if let Some(selection) = selection {
-                    Plan::<Logical>::new().step(selection)
+                    Plan::new().step(selection)
                 } else {
-                    Plan::<Logical>::new()
+                    Plan::new()
                 };
-                let mut first = recipe.compile().expect("first worker");
-                let mut second = recipe.compile().expect("second worker");
+                let mut first = recipe.build().expect("first worker");
+                let mut second = recipe.build().expect("second worker");
                 drop(recipe);
                 for plan in [&mut first, &mut second] {
                     for (seq, e, d) in [
@@ -604,16 +605,23 @@ mod tests {
                         };
                         let quality = vec![b'I'; seq.len()];
                         let record = RecordView::new(b"read", seq, &quality);
-                        let mut arena = TransformArena::new();
                         let mut observer = RunObserver::new("test".to_owned());
-                        let outcome = plan
-                            .execute(record, &mut arena, &mut observer)
-                            .expect("execute");
-                        assert_eq!(
-                            outcome.emitted().count(),
-                            usize::from(keep),
-                            "{policy:?} {e_index} {d_index} {seq:?}"
-                        );
+                        let mut seen = false;
+                        plan.execute(
+                            ActiveUnit::Single(record),
+                            &mut observer,
+                            &mut |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+                                seen = true;
+                                assert_eq!(
+                                    outcome.emitted().count(),
+                                    usize::from(keep),
+                                    "{policy:?} {e_index} {d_index} {seq:?}"
+                                );
+                                Ok(())
+                            },
+                        )
+                        .expect("execute");
+                        assert!(seen);
                     }
                 }
             }
@@ -625,7 +633,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = index(dir.path(), "enrich", vec![0, 21]);
         for policy in [OrphanPolicy::DropPair, OrphanPolicy::EmitOrphan] {
-            let recipe = Plan::<Logical>::new()
+            let recipe = Plan::new()
                 .step(
                     MinimizerFilter::builder()
                         .enrich_index(path.as_path())
@@ -634,7 +642,7 @@ mod tests {
                         .expect("filter"),
                 )
                 .orphan_policy(policy);
-            let mut plan = recipe.compile().expect("worker");
+            let mut plan = recipe.build().expect("worker");
             for (left, right, keep) in [
                 (b"AAA".as_slice(), b"CCC".as_slice(), true),
                 (b"CCC", b"AAA", true),
@@ -644,13 +652,20 @@ mod tests {
                 let left = RecordView::new(b"read", left, b"III");
                 let right = RecordView::new(b"read", right, b"III");
                 let pair = RecordPair::try_new(left.into(), right.into()).expect("pair");
-                let mut arena = TransformArena::new();
                 let mut observer = RunObserver::new("test".to_owned());
-                let outcome = plan
-                    .execute(pair, &mut arena, &mut observer)
-                    .expect("execute");
-                assert_eq!(outcome.emitted().count(), if keep { 2 } else { 0 });
-                assert_eq!(outcome.rejection_count(), usize::from(!keep));
+                let mut seen = false;
+                plan.execute(
+                    ActiveUnit::Pair(pair),
+                    &mut observer,
+                    &mut |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+                        seen = true;
+                        assert_eq!(outcome.emitted().count(), if keep { 2 } else { 0 });
+                        assert_eq!(outcome.rejection_count(), usize::from(!keep));
+                        Ok(())
+                    },
+                )
+                .expect("execute");
+                assert!(seen);
                 assert_eq!(observer.reads_rejected, if keep { 0 } else { 2 });
                 assert_eq!(observer.reads_suppressed, 0);
             }

@@ -1,7 +1,5 @@
 //! Logical authoring and execution substrate for streaming preprocessing plans.
 
-use std::marker::PhantomData;
-
 use bumpalo::Bump;
 
 use crate::{
@@ -9,12 +7,6 @@ use crate::{
     observer::RunObserver,
     record::{RecordPair, RecordView},
 };
-
-/// Typestate marker for a logical preprocessing plan still being authored.
-pub(crate) struct Logical;
-
-/// Typestate marker for a compiled execution plan ready to run.
-pub(crate) struct Execution;
 
 /// Policy for handling paired reads when exactly one mate survives per-read execution.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -243,7 +235,7 @@ impl StepContext<'_, '_> {
     }
 }
 
-/// Internal executable step stored by compiled execution plans.
+/// Internal step stored by executable plans.
 pub(crate) trait ExecutionStep: Send {
     /// Apply this step to an active execution unit.
     fn apply<'a>(
@@ -260,7 +252,7 @@ pub(crate) trait ActiveUnitSink {
 }
 
 /// A prepared, one-shot read-set worker. Retained units must be owned by the worker.
-/// Workers must propagate downstream errors. Definitions are reusable; compilation creates
+/// Workers must propagate downstream errors. Definitions are reusable; building a plan creates
 /// independent workers. Emissions continue through the remaining plan, both during ingestion
 /// and successful EOF finalization. Cleanup on error must not emit more units.
 pub(crate) trait ReadSetTransform: Send + 'static {
@@ -277,16 +269,6 @@ enum LogicalPlanItem {
     ReadSet(Box<dyn PrepareExecutionStep<dyn ReadSetTransform>>),
 }
 
-enum PhysicalPlanItem {
-    PerUnitChain(PerUnitChain),
-    ReadSet(ReadSetStage),
-}
-
-struct ReadSetStage {
-    worker: Option<Box<dyn ReadSetTransform>>,
-    stats: ReadSetStats,
-}
-
 /// Execution-unit counts returned only after the complete plan drains successfully.
 ///
 /// A single or an intact pair each counts as one unit. These counts do not classify rejections;
@@ -297,47 +279,6 @@ pub(crate) struct ReadSetStats {
     pub ingested: u64,
     /// Units emitted before downstream filtering or transformation.
     pub emitted: u64,
-}
-
-struct PerUnitChain {
-    steps: Vec<Box<dyn ExecutionStep>>,
-    arena: TransformArena,
-}
-
-impl PerUnitChain {
-    fn new(steps: Vec<Box<dyn ExecutionStep>>) -> Self {
-        Self {
-            steps,
-            arena: TransformArena::new(),
-        }
-    }
-
-    fn push(&mut self, step: Box<dyn ExecutionStep>) {
-        self.steps.push(step);
-    }
-
-    fn execute_unit<'a>(
-        &mut self,
-        unit: ActiveUnit<'a>,
-        context: &mut StepContext<'a, '_>,
-    ) -> Result<StepOutcome<'a>> {
-        Self::execute_steps(&mut self.steps, unit, context)
-    }
-
-    fn execute_steps<'a>(
-        steps: &mut [Box<dyn ExecutionStep>],
-        mut unit: ActiveUnit<'a>,
-        context: &mut StepContext<'a, '_>,
-    ) -> Result<StepOutcome<'a>> {
-        for step in steps {
-            match step.apply(unit, context)? {
-                StepOutcome::Continue(next) => unit = next,
-                StepOutcome::Stop(outcome) => return Ok(StepOutcome::Stop(outcome)),
-            }
-        }
-
-        Ok(StepOutcome::Continue(unit))
-    }
 }
 
 /// Internal wrapper that turns a filter operation into a runtime step.
@@ -493,32 +434,26 @@ pub(crate) trait PrepareExecutionStep<T: ?Sized = dyn ExecutionStep>:
     fn prepare(&self) -> Result<Box<T>>;
 }
 
-/// Authored logical plan and compiled execution plan with typestate.
-pub(crate) struct Plan<S> {
-    logical_items: Vec<LogicalPlanItem>,
-    physical_items: Vec<PhysicalPlanItem>,
-    orphan_policy: OrphanPolicy,
-    failed: bool,
-    _state: PhantomData<S>,
+/// Reusable preprocessing plan definitions.
+pub(crate) struct Plan {
+    definitions: Vec<LogicalPlanItem>,
+    policy: OrphanPolicy,
 }
 
-impl Plan<Logical> {
-    /// Construct a new empty logical plan.
+impl Plan {
+    /// Construct an empty plan.
     pub fn new() -> Self {
         Self {
-            logical_items: Vec::new(),
-            physical_items: Vec::new(),
-            orphan_policy: OrphanPolicy::default(),
-            failed: false,
-            _state: PhantomData,
+            definitions: Vec::new(),
+            policy: OrphanPolicy::default(),
         }
     }
 }
 
-/// Trait implemented only by logical plans that can accept new steps and compile.
+/// Fluent composition and building of reusable plan definitions.
 pub(crate) trait BuildPlan: Sized {
-    /// Compiled execution plan type produced when authoring is complete.
-    type Execution;
+    /// Executable plan produced by this builder.
+    type Plan: Execute;
 
     /// Append one operation to the plan.
     fn step<O>(self, op: O) -> Self
@@ -533,79 +468,45 @@ pub(crate) trait BuildPlan: Sized {
     /// Set the orphan policy used by paired execution.
     fn orphan_policy(self, policy: OrphanPolicy) -> Self;
 
-    /// Prepare an owned executable plan without consuming the logical plan.
-    fn compile(&self) -> Result<Self::Execution>;
+    /// Build an independent executable plan without consuming its definition.
+    fn build(&self) -> Result<Self::Plan>;
 }
 
-impl BuildPlan for Plan<Logical> {
-    type Execution = Plan<Execution>;
+impl BuildPlan for Plan {
+    type Plan = ExecutablePlan;
 
-    fn step<O>(mut self, op: O) -> Self
-    where
-        O: PrepareExecutionStep,
-    {
-        self.logical_items
+    fn step<O: PrepareExecutionStep>(mut self, op: O) -> Self {
+        self.definitions
             .push(LogicalPlanItem::PerUnit(Box::new(op)));
         self
     }
 
-    fn read_set_transform<T>(mut self, transform: T) -> Self
-    where
-        T: PrepareExecutionStep<dyn ReadSetTransform>,
-    {
-        self.logical_items
+    fn read_set_transform<T: PrepareExecutionStep<dyn ReadSetTransform>>(
+        mut self,
+        transform: T,
+    ) -> Self {
+        self.definitions
             .push(LogicalPlanItem::ReadSet(Box::new(transform)));
         self
     }
 
     fn orphan_policy(mut self, policy: OrphanPolicy) -> Self {
-        self.orphan_policy = policy;
+        self.policy = policy;
         self
     }
 
-    fn compile(&self) -> Result<Self::Execution> {
-        let stage_count = self
-            .logical_items
-            .chunk_by(|left, right| {
-                matches!(left, LogicalPlanItem::PerUnit(_))
-                    && matches!(right, LogicalPlanItem::PerUnit(_))
-            })
-            .count();
-        let mut physical_items = Vec::with_capacity(stage_count);
+    fn build(&self) -> Result<ExecutablePlan> {
+        let mut plan = ExecutablePlan::new(self.policy);
+        let mut tail = &mut plan;
 
-        for (index, item) in self.logical_items.iter().enumerate() {
-            match item {
-                LogicalPlanItem::PerUnit(definition) => {
-                    let step = definition.prepare()?;
-                    if let Some(PhysicalPlanItem::PerUnitChain(chain)) = physical_items.last_mut() {
-                        chain.push(step);
-                    } else {
-                        let chain_len = self.logical_items[index..]
-                            .iter()
-                            .take_while(|item| matches!(item, LogicalPlanItem::PerUnit(_)))
-                            .count();
-                        let mut steps = Vec::with_capacity(chain_len);
-                        steps.push(step);
-                        physical_items
-                            .push(PhysicalPlanItem::PerUnitChain(PerUnitChain::new(steps)));
-                    }
-                }
-                LogicalPlanItem::ReadSet(transform) => {
-                    physical_items.push(PhysicalPlanItem::ReadSet(ReadSetStage {
-                        worker: Some(transform.prepare()?),
-                        stats: ReadSetStats::default(),
-                    }));
-                }
-            }
+        for group in self.definitions.chunk_by(|left, right| {
+            matches!(left, LogicalPlanItem::PerUnit(_))
+                && matches!(right, LogicalPlanItem::PerUnit(_))
+        }) {
+            tail = tail.prepare_group(group)?;
         }
 
-        Ok(Plan {
-            logical_items: Vec::new(),
-            physical_items,
-            orphan_policy: self.orphan_policy,
-            failed: false,
-            _state: PhantomData,
-        })
+        Ok(plan)
     }
 }
 
@@ -637,17 +538,6 @@ impl<'a> ExecutionOutcome<'a> {
     }
 }
 
-/// Executable plan surface over a specific execution unit type.
-pub(crate) trait Execute<'a, In> {
-    /// Execute the compiled plan against one execution unit.
-    fn execute(
-        &mut self,
-        input: In,
-        arena: &'a mut TransformArena,
-        observer: &mut RunObserver,
-    ) -> Result<ExecutionOutcome<'a>>;
-}
-
 /// Trait for outputs that can consume a full plan execution outcome.
 pub(crate) trait UnitOutput {
     /// Write the emitted records in one outcome and update output counters.
@@ -658,224 +548,238 @@ pub(crate) trait UnitOutput {
     ) -> Result<()>;
 }
 
-fn increment(count: &mut u64) -> Result<()> {
-    *count = count
-        .checked_add(1)
-        .ok_or_else(|| InternalError::PlanInvariant {
-            detail: "read-set stage count overflow".to_owned(),
-        })?;
-    Ok(())
-}
+/// Execute borrowed units through a plan and finish its deferred work.
+///
+/// Implementations must consume output views synchronously and own any input retained between
+/// calls. An execution error permanently prevents further work, including semantic finishing.
+/// Dropping a plan releases resources without emitting buffered units.
+pub(crate) trait Execute {
+    /// Execute one unit, synchronously delivering zero or more completed outcomes.
+    fn execute(
+        &mut self,
+        unit: ActiveUnit<'_>,
+        observer: &mut RunObserver,
+        output: &mut dyn UnitOutput,
+    ) -> Result<()>;
 
-/// Counts units emitted by a read-set worker and processes them through the remaining plan.
-struct ReadSetOutput<'a> {
-    stages: &'a mut [PhysicalPlanItem],
-    observer: &'a mut RunObserver,
-    output: &'a mut dyn UnitOutput,
-    policy: OrphanPolicy,
-    emitted: &'a mut u64,
-}
+    /// Finish deferred work after verified EOF, returning boundary counts only on success.
+    fn finish(
+        self,
+        observer: &mut RunObserver,
+        output: &mut dyn UnitOutput,
+    ) -> Result<Vec<ReadSetStats>>;
 
-impl ActiveUnitSink for ReadSetOutput<'_> {
-    fn emit_unit(&mut self, unit: ActiveUnit<'_>) -> Result<()> {
-        increment(self.emitted)?;
-        feed(self.stages, unit, self.observer, self.output, self.policy)
+    /// Execute a batch in order, stopping at its first error without finishing the plan.
+    #[allow(
+        dead_code,
+        reason = "provided for batch callers; CLI parsers lend one unit at a time"
+    )]
+    fn execute_batch<'unit, I>(
+        &mut self,
+        units: I,
+        observer: &mut RunObserver,
+        output: &mut dyn UnitOutput,
+    ) -> Result<()>
+    where
+        Self: Sized,
+        I: IntoIterator<Item = ActiveUnit<'unit>>,
+    {
+        for unit in units {
+            self.execute(unit, observer, output)?;
+        }
+        Ok(())
     }
 }
 
-fn feed(
-    stages: &mut [PhysicalPlanItem],
-    unit: ActiveUnit<'_>,
-    observer: &mut RunObserver,
-    output: &mut dyn UnitOutput,
+/// The built-in executable plan, owning ordinary steps, scratch, and set boundaries.
+pub(crate) struct ExecutablePlan {
+    steps: Vec<Box<dyn ExecutionStep>>,
+    arena: TransformArena,
     policy: OrphanPolicy,
-) -> Result<()> {
-    let Some((head, tail)) = stages.split_first_mut() else {
-        let emitted = match unit {
-            ActiveUnit::Single(record) => EmittedUnit::Single(record),
-            ActiveUnit::Pair(pair) => EmittedUnit::Pair(pair),
-        };
-        return output.write_outcome(
-            &ExecutionOutcome {
-                emitted,
-                rejection_count: 0,
-            },
-            observer,
-        );
-    };
-    match head {
-        PhysicalPlanItem::PerUnitChain(chain) => {
-            chain.arena.reset();
-            let mut context = StepContext {
-                arena: &chain.arena,
-                observer,
-                orphan_policy: policy,
-                rejection_count: 0,
-            };
-            match PerUnitChain::execute_steps(&mut chain.steps, unit, &mut context)? {
-                StepOutcome::Continue(next) if tail.is_empty() => {
-                    let emitted = match next {
-                        ActiveUnit::Single(record) => EmittedUnit::Single(record),
-                        ActiveUnit::Pair(pair) => EmittedUnit::Pair(pair),
-                    };
-                    output.write_outcome(&context.outcome(emitted), context.observer)
+    failed: bool,
+    boundary: Option<Box<ReadSetStage>>,
+}
+
+struct ReadSetStage {
+    worker: Box<dyn ReadSetTransform>,
+    stats: ReadSetStats,
+    downstream: ExecutablePlan,
+}
+
+impl ExecutablePlan {
+    fn new(policy: OrphanPolicy) -> Self {
+        Self {
+            steps: Vec::new(),
+            arena: TransformArena::new(),
+            policy,
+            failed: false,
+            boundary: None,
+        }
+    }
+
+    fn prepare_group(&mut self, definitions: &[LogicalPlanItem]) -> Result<&mut Self> {
+        if matches!(definitions.first(), Some(LogicalPlanItem::PerUnit(_))) {
+            self.steps.reserve_exact(definitions.len());
+        }
+
+        let mut tail = self;
+
+        for definition in definitions {
+            match definition {
+                LogicalPlanItem::PerUnit(definition) => {
+                    tail.steps.push(definition.prepare()?);
                 }
-                StepOutcome::Continue(next) => feed(tail, next, context.observer, output, policy),
-                StepOutcome::Stop(outcome) => output.write_outcome(&outcome, context.observer),
+
+                LogicalPlanItem::ReadSet(definition) => {
+                    let boundary = tail.boundary.insert(Box::new(ReadSetStage {
+                        worker: definition.prepare()?,
+                        stats: ReadSetStats::default(),
+                        downstream: Self::new(tail.policy),
+                    }));
+
+                    tail = &mut boundary.downstream;
+                }
             }
         }
-        PhysicalPlanItem::ReadSet(stage) => {
-            let mut sink = ReadSetOutput {
-                stages: tail,
-                observer,
-                output,
-                policy,
-                emitted: &mut stage.stats.emitted,
-            };
-            stage
-                .worker
-                .as_mut()
-                .expect("worker present")
-                .ingest(unit, &mut sink)?;
-            increment(&mut stage.stats.ingested)
+
+        Ok(tail)
+    }
+
+    fn ensure_healthy(&self) -> Result<()> {
+        if self.failed {
+            return Err(InternalError::PlanInvariant {
+                detail: "execution already failed".to_owned(),
+            }
+            .into());
         }
+        Ok(())
     }
 }
 
-impl Plan<Execution> {
-    /// Feed one admitted unit synchronously. Errors poison the runner; it must be dropped.
-    pub fn ingest(
+impl Execute for ExecutablePlan {
+    fn execute(
         &mut self,
         unit: ActiveUnit<'_>,
         observer: &mut RunObserver,
         output: &mut dyn UnitOutput,
     ) -> Result<()> {
-        if self.failed {
-            return Err(InternalError::PlanInvariant {
-                detail: "read-set runner already failed".to_owned(),
-            }
-            .into());
-        }
-        let result = feed(
-            &mut self.physical_items,
-            unit,
+        self.ensure_healthy()?;
+        self.failed = true; // Every early error or unwind leaves execution poisoned.
+        self.arena.reset();
+        let mut context = StepContext {
+            arena: &self.arena,
             observer,
-            output,
-            self.orphan_policy,
-        );
-        self.failed = result.is_err();
-        result
+            orphan_policy: self.policy,
+            rejection_count: 0,
+        };
+        let mut unit = unit;
+        for step in &mut self.steps {
+            match step.apply(unit, &mut context)? {
+                StepOutcome::Continue(next) => unit = next,
+                StepOutcome::Stop(outcome) => {
+                    output.write_outcome(&outcome, context.observer)?;
+                    self.failed = false;
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(stage) = &mut self.boundary {
+            let mut sink = ReadSetOutput {
+                downstream: &mut stage.downstream,
+                emitted: &mut stage.stats.emitted,
+                observer: context.observer,
+                output,
+            };
+            stage.worker.ingest(unit, &mut sink)?;
+            stage.stats.ingested = stage.stats.ingested.checked_add(1).ok_or_else(|| {
+                InternalError::PlanInvariant {
+                    detail: format!(
+                        "read-set transform `{}` ingestion count overflow",
+                        stage.worker.code()
+                    ),
+                }
+            })?;
+        } else {
+            let emitted = match unit {
+                ActiveUnit::Single(record) => EmittedUnit::Single(record),
+                ActiveUnit::Pair(pair) => EmittedUnit::Pair(pair),
+            };
+            output.write_outcome(&context.outcome(emitted), context.observer)?;
+        }
+        self.failed = false;
+        Ok(())
     }
 
-    /// Finish workers in stage order only after verified EOF; return boundary counts on success.
-    pub fn finish(
+    fn finish(
         mut self,
         observer: &mut RunObserver,
         output: &mut dyn UnitOutput,
     ) -> Result<Vec<ReadSetStats>> {
-        if self.failed {
-            return Err(InternalError::PlanInvariant {
-                detail: "read-set runner already failed".to_owned(),
-            }
-            .into());
+        let mut counts = Vec::new();
+        loop {
+            self.ensure_healthy()?;
+            self.failed = true;
+            let Some(boundary) = self.boundary.take() else {
+                return Ok(counts);
+            };
+            let ReadSetStage {
+                worker,
+                mut stats,
+                mut downstream,
+            } = *boundary;
+            let mut sink = ReadSetOutput {
+                downstream: &mut downstream,
+                emitted: &mut stats.emitted,
+                observer,
+                output,
+            };
+            worker.finish(&mut sink)?;
+            counts.push(stats);
+            self = downstream;
         }
-        for index in 0..self.physical_items.len() {
-            let (head, tail) = self.physical_items.split_at_mut(index + 1);
-            if let PhysicalPlanItem::ReadSet(stage) = &mut head[index] {
-                let worker = stage.worker.take().expect("worker present");
-                let mut sink = ReadSetOutput {
-                    stages: tail,
-                    observer,
-                    output,
-                    policy: self.orphan_policy,
-                    emitted: &mut stage.stats.emitted,
-                };
-                worker.finish(&mut sink)?;
-            }
-        }
-        Ok(self
-            .physical_items
-            .into_iter()
-            .filter_map(|stage| match stage {
-                PhysicalPlanItem::ReadSet(stage) => Some(stage.stats),
-                PhysicalPlanItem::PerUnitChain(_) => None,
-            })
-            .collect())
-    }
-
-    /// Execute all compiled steps against one active unit.
-    fn execute_unit<'a>(
-        &mut self,
-        mut unit: ActiveUnit<'a>,
-        arena: &'a mut TransformArena,
-        observer: &mut RunObserver,
-    ) -> Result<ExecutionOutcome<'a>> {
-        let mut context = StepContext {
-            arena,
-            observer,
-            orphan_policy: self.orphan_policy,
-            rejection_count: 0,
-        };
-
-        for item in &mut self.physical_items {
-            match item {
-                PhysicalPlanItem::PerUnitChain(chain) => {
-                    match chain.execute_unit(unit, &mut context)? {
-                        StepOutcome::Continue(next) => unit = next,
-                        StepOutcome::Stop(outcome) => return Ok(outcome),
-                    }
-                }
-                PhysicalPlanItem::ReadSet(transform) => {
-                    return Err(InternalError::PlanInvariant {
-                        detail: format!(
-                            "read-set transform `{}` requires whole-read-set execution",
-                            transform.worker.as_ref().expect("worker present").code()
-                        ),
-                    }
-                    .into());
-                }
-            }
-        }
-
-        Ok(context.outcome(match unit {
-            ActiveUnit::Single(record) => EmittedUnit::Single(record),
-            ActiveUnit::Pair(pair) => EmittedUnit::Pair(pair),
-        }))
     }
 }
 
-impl<'a> Execute<'a, RecordView<'a>> for Plan<Execution> {
-    fn execute(
-        &mut self,
-        input: RecordView<'a>,
-        arena: &'a mut TransformArena,
-        observer: &mut RunObserver,
-    ) -> Result<ExecutionOutcome<'a>> {
-        self.execute_unit(ActiveUnit::Single(input), arena, observer)
+/// Counts a worker's emissions before executing its downstream continuation.
+struct ReadSetOutput<'a> {
+    downstream: &'a mut ExecutablePlan,
+    emitted: &'a mut u64,
+    observer: &'a mut RunObserver,
+    output: &'a mut dyn UnitOutput,
+}
+
+impl ActiveUnitSink for ReadSetOutput<'_> {
+    fn emit_unit(&mut self, unit: ActiveUnit<'_>) -> Result<()> {
+        *self.emitted =
+            self.emitted
+                .checked_add(1)
+                .ok_or_else(|| InternalError::PlanInvariant {
+                    detail: "read-set emission count overflow".to_owned(),
+                })?;
+        self.downstream.execute(unit, self.observer, self.output)
     }
 }
 
-impl<'a> Execute<'a, RecordPair<'a>> for Plan<Execution> {
-    fn execute(
-        &mut self,
-        input: RecordPair<'a>,
-        arena: &'a mut TransformArena,
-        observer: &mut RunObserver,
-    ) -> Result<ExecutionOutcome<'a>> {
-        self.execute_unit(input.into(), arena, observer)
+impl Drop for ExecutablePlan {
+    fn drop(&mut self) {
+        // Detach descendants before dropping each boundary; never drain workers during cleanup.
+        while let Some(mut boundary) = self.boundary.take() {
+            self.boundary = boundary.downstream.boundary.take();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ActiveUnitSink, BuildPlan, Execute, ExecutionOutcome, FilterStep, Logical, OrphanPolicy,
-        PairRelation, PhysicalPlanItem, Plan, PrepareExecutionStep, ReadFilter, ReadSetTransform,
+        ActiveUnitSink, BuildPlan, ExecutablePlan, Execute, ExecutionOutcome, FilterStep,
+        OrphanPolicy, PairRelation, Plan, PrepareExecutionStep, ReadFilter, ReadSetTransform,
         ReadTransform, RecordPair, RejectionReason, TransformArena, TransformResult, TransformStep,
         UnitOutput,
     };
     use crate::{
         error::{InternalError, RunError},
+        filter::MinLengthFilter,
         observer::RunObserver,
         record::RecordView,
     };
@@ -883,7 +787,7 @@ mod tests {
     use std::{
         cell::Cell,
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
         },
     };
@@ -1081,19 +985,19 @@ mod tests {
                 fail,
             };
             let plan = if fail_read_set {
-                Plan::<Logical>::new()
+                Plan::new()
                     .step(definition(false))
                     .read_set_transform(definition(true))
                     .step(definition(false))
             } else {
-                Plan::<Logical>::new()
+                Plan::new()
                     .read_set_transform(definition(false))
                     .step(definition(true))
                     .read_set_transform(definition(false))
             };
             for attempt in 1..=2 {
                 assert!(
-                    matches!(plan.compile(), Err(RunError::Internal(InternalError::PlanInvariant { detail })) if detail == "prepare failure")
+                    matches!(plan.build(), Err(RunError::Internal(InternalError::PlanInvariant { detail })) if detail == "prepare failure")
                 );
                 assert_eq!(drops.load(Ordering::SeqCst), attempt * 2);
             }
@@ -1101,177 +1005,198 @@ mod tests {
     }
 
     #[test]
-    fn logical_plan_accumulates_steps_and_compiles() {
-        let _plan = Plan::<Logical>::new()
+    fn plan_accumulates_steps_and_builds() {
+        let _plan = Plan::new()
             .step(MinLength::new(4))
             .step(TrimPrefix::new(1))
-            .compile()
+            .build()
             .expect("logical operations should prepare");
     }
 
     #[test]
-    fn compiled_executions_outlive_the_reusable_logical_plan() {
-        let recipe = Plan::<Logical>::new()
-            .step(TrimPrefix::new(1))
-            .step(MinLength::new(3));
-        let mut first = recipe.compile().expect("first execution should prepare");
-        let mut second = recipe.compile().expect("second execution should prepare");
+    fn built_executable_plans_outlive_the_reusable_logical_plan() {
+        let recipe = Plan::new().step(TrimPrefix::new(1)).step(MinLength::new(3));
+        let mut first = recipe.build().expect("first execution should prepare");
+        let mut second = recipe.build().expect("second execution should prepare");
         drop(recipe);
 
         for execution in [&mut first, &mut second] {
-            let mut arena = TransformArena::new();
             let mut observer = RunObserver::new("test".to_owned());
-            let outcome = execution
-                .execute(record(b"ACGT"), &mut arena, &mut observer)
-                .expect("prepared execution should own its operations");
-            let sequences = outcome
-                .emitted()
-                .map(|record| record.sequence())
-                .collect::<Vec<_>>();
-            assert_eq!(sequences, [b"CGT".as_slice()]);
-            assert_eq!(observer.reads_rejected, 0);
-            assert_eq!(observer.transform_counts["trim_prefix"], 1);
+            let calls = Cell::new(0);
+            execution
+                .execute(
+                    super::ActiveUnit::Single(record(b"ACGT")),
+                    &mut observer,
+                    &mut |outcome: &ExecutionOutcome<'_>, observer: &mut RunObserver| {
+                        calls.set(calls.get() + 1);
+                        let sequences = outcome
+                            .emitted()
+                            .map(|record| record.sequence())
+                            .collect::<Vec<_>>();
+                        assert_eq!(sequences, [b"CGT".as_slice()]);
+                        assert_eq!(observer.reads_rejected, 0);
+                        assert_eq!(observer.transform_counts["trim_prefix"], 1);
+                        Ok(())
+                    },
+                )
+                .expect("ingest");
+            assert_eq!(calls.get(), 1);
         }
     }
 
     #[test]
-    fn compile_groups_adjacent_per_unit_steps_around_read_set_transforms() {
-        let plan = Plan::<Logical>::new()
+    fn build_groups_adjacent_per_unit_steps_around_read_set_transforms() {
+        let plan = Plan::new()
             .step(MinLength::new(4))
             .step(TrimPrefix::new(1))
             .read_set_transform(FakeReadSetTransform)
             .step(MinLength::new(3))
-            .compile()
+            .build()
             .expect("all stages should prepare");
 
-        assert_eq!(plan.physical_items.len(), 3);
-        assert!(matches!(
-            plan.physical_items[0],
-            PhysicalPlanItem::PerUnitChain(_)
-        ));
-        assert!(matches!(
-            plan.physical_items[1],
-            PhysicalPlanItem::ReadSet(_)
-        ));
-        assert!(matches!(
-            plan.physical_items[2],
-            PhysicalPlanItem::PerUnitChain(_)
-        ));
+        assert_eq!(plan.steps.len(), 2);
+        let downstream = &plan.boundary.as_ref().expect("boundary").downstream;
+        assert_eq!(downstream.steps.len(), 1);
+        assert!(downstream.boundary.is_none());
     }
 
     #[test]
-    fn streaming_only_plan_compiles_to_one_per_unit_chain() {
-        let plan = Plan::<Logical>::new()
+    fn ordinary_steps_share_one_execution() {
+        let plan = Plan::new()
             .step(MinLength::new(4))
             .step(TrimPrefix::new(1))
-            .compile()
+            .build()
             .expect("streaming operations should prepare");
 
-        assert_eq!(plan.physical_items.len(), 1);
-        assert!(matches!(
-            plan.physical_items[0],
-            PhysicalPlanItem::PerUnitChain(_)
-        ));
+        assert_eq!(plan.steps.len(), 2);
+        assert!(plan.boundary.is_none());
     }
 
     #[test]
-    fn per_unit_execution_rejects_read_set_transforms() {
-        let mut plan = Plan::<Logical>::new()
+    fn unified_execution_accepts_read_set_transforms() {
+        let mut plan = Plan::new()
             .read_set_transform(FakeReadSetTransform)
-            .compile()
-            .expect("read-set operation should prepare");
-        let mut arena = TransformArena::new();
+            .build()
+            .expect("prepare");
         let mut observer = RunObserver::new("test".to_owned());
-
-        let Err(error) = plan.execute(record(b"ACGT"), &mut arena, &mut observer) else {
-            panic!("per-unit execution should reject read-set transforms");
-        };
-
-        assert!(matches!(
-            error,
-            RunError::Internal(InternalError::PlanInvariant { detail })
-                if detail.contains("fake_read_set")
-        ));
-    }
-
-    #[test]
-    fn single_execution_rejects_record_when_filter_fails() {
-        let mut plan = Plan::<Logical>::new()
-            .step(MinLength::new(6))
-            .compile()
-            .expect("filter should prepare");
-        let mut arena = TransformArena::new();
-        let mut observer = RunObserver::new("test".to_owned());
-
-        let outcome = plan
-            .execute(record(b"ACGT"), &mut arena, &mut observer)
-            .expect("single-record filter failure should produce a rejected outcome");
-
-        assert_eq!(outcome.emitted().count(), 0);
-        assert_eq!(outcome.rejection_count(), 1);
-        assert_eq!(observer.rejection_counts.get("too_short"), Some(&1));
-    }
-
-    #[test]
-    fn single_execution_applies_transform_in_order() {
-        let mut plan = Plan::<Logical>::new()
-            .step(TrimPrefix::new(1))
-            .compile()
-            .expect("transform should prepare");
-        let mut arena = TransformArena::new();
-        let mut observer = RunObserver::new("test".to_owned());
-
-        let outcome = plan
-            .execute(record(b"ACGT"), &mut arena, &mut observer)
-            .expect("single-record transform should produce an emitted outcome");
-
-        assert_eq!(outcome.emitted().count(), 1);
+        let mut terminal = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
+        plan.execute(
+            super::ActiveUnit::Single(record(b"ACGT")),
+            &mut observer,
+            &mut terminal,
+        )
+        .expect("ingest");
         assert_eq!(
-            outcome
-                .emitted()
-                .next()
-                .expect("record should emit")
-                .sequence(),
-            b"CGT"
+            plan.finish(&mut observer, &mut terminal).expect("finish"),
+            [super::ReadSetStats {
+                ingested: 1,
+                emitted: 0
+            }]
         );
     }
 
     #[test]
-    fn paired_execution_drops_orphan_by_default() {
-        let mut plan = Plan::<Logical>::new()
+    fn single_execution_rejects_record_when_filter_fails() {
+        let mut plan = Plan::new()
             .step(MinLength::new(6))
-            .compile()
+            .build()
             .expect("filter should prepare");
-        let mut arena = TransformArena::new();
+
         let mut observer = RunObserver::new("test".to_owned());
+        let calls = Cell::new(0);
+        plan.execute(
+            super::ActiveUnit::Single(record(b"ACGT")),
+            &mut observer,
+            &mut |outcome: &ExecutionOutcome<'_>, observer: &mut RunObserver| {
+                calls.set(calls.get() + 1);
+                assert_eq!(outcome.emitted().count(), 0);
+                assert_eq!(outcome.rejection_count(), 1);
+                assert_eq!(observer.rejection_counts.get("too_short"), Some(&1));
+                Ok(())
+            },
+        )
+        .expect("ingest");
+        assert_eq!(calls.get(), 1);
+    }
 
-        let outcome = plan
-            .execute(pair(b"ACGTAC", b"ACGT"), &mut arena, &mut observer)
-            .expect("paired filter failure should produce a rejected outcome");
+    #[test]
+    fn single_execution_applies_transform_in_order() {
+        let mut plan = Plan::new()
+            .step(TrimPrefix::new(1))
+            .build()
+            .expect("transform should prepare");
 
-        assert_eq!(outcome.emitted().count(), 0);
-        assert_eq!(outcome.rejection_count(), 1);
-        assert_eq!(observer.reads_rejected, 1);
-        assert_eq!(observer.reads_suppressed, 1);
+        let mut observer = RunObserver::new("test".to_owned());
+        let calls = Cell::new(0);
+        plan.execute(
+            super::ActiveUnit::Single(record(b"ACGT")),
+            &mut observer,
+            &mut |outcome: &ExecutionOutcome<'_>, _observer: &mut RunObserver| {
+                calls.set(calls.get() + 1);
+                assert_eq!(outcome.emitted().count(), 1);
+                assert_eq!(
+                    outcome
+                        .emitted()
+                        .next()
+                        .expect("record should emit")
+                        .sequence(),
+                    b"CGT"
+                );
+                Ok(())
+            },
+        )
+        .expect("ingest");
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn paired_execution_drops_orphan_by_default() {
+        let mut plan = Plan::new()
+            .step(MinLength::new(6))
+            .build()
+            .expect("filter should prepare");
+
+        let mut observer = RunObserver::new("test".to_owned());
+        let calls = Cell::new(0);
+        plan.execute(
+            super::ActiveUnit::Pair(pair(b"ACGTAC", b"ACGT")),
+            &mut observer,
+            &mut |outcome: &ExecutionOutcome<'_>, observer: &mut RunObserver| {
+                calls.set(calls.get() + 1);
+                assert_eq!(outcome.emitted().count(), 0);
+                assert_eq!(outcome.rejection_count(), 1);
+                assert_eq!(observer.reads_rejected, 1);
+                assert_eq!(observer.reads_suppressed, 1);
+                Ok(())
+            },
+        )
+        .expect("ingest");
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
     fn paired_execution_can_emit_orphan_when_policy_allows() {
-        let mut plan = Plan::<Logical>::new()
+        let mut plan = Plan::new()
             .step(MinLength::new(6))
             .orphan_policy(OrphanPolicy::EmitOrphan)
-            .compile()
+            .build()
             .expect("filter should prepare");
-        let mut arena = TransformArena::new();
+
         let mut observer = RunObserver::new("test".to_owned());
-
-        let outcome = plan
-            .execute(pair(b"ACGTAC", b"ACGT"), &mut arena, &mut observer)
-            .expect("paired orphan policy should produce an emitted orphan outcome");
-
-        assert_eq!(outcome.emitted().count(), 1);
-        assert_eq!(outcome.rejection_count(), 1);
-        assert_eq!(observer.reads_suppressed, 0);
+        let calls = Cell::new(0);
+        plan.execute(
+            super::ActiveUnit::Pair(pair(b"ACGTAC", b"ACGT")),
+            &mut observer,
+            &mut |outcome: &ExecutionOutcome<'_>, observer: &mut RunObserver| {
+                calls.set(calls.get() + 1);
+                assert_eq!(outcome.emitted().count(), 1);
+                assert_eq!(outcome.rejection_count(), 1);
+                assert_eq!(observer.reads_suppressed, 0);
+                Ok(())
+            },
+        )
+        .expect("ingest");
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
@@ -1283,41 +1208,49 @@ mod tests {
                 (b"ACGTAC".as_slice(), b"ACGT".as_slice()),
                 (b"ACGTAC".as_slice(), b"ACGTAC".as_slice()),
             ] {
-                let mut plan = Plan::<Logical>::new()
+                let mut plan = Plan::new()
                     .step(MinLength::new(6))
                     .orphan_policy(policy)
-                    .compile()
+                    .build()
                     .expect("prepare");
                 let mut observer = RunObserver::new("test".to_owned());
-                let mut arena = TransformArena::new();
-                let outcome = plan
-                    .execute(pair(left, right), &mut arena, &mut observer)
-                    .expect("execute");
-                let failures = usize::from(left.len() < 6) + usize::from(right.len() < 6);
-                let emitted = if failures == 0 {
-                    2
-                } else {
-                    usize::from(failures == 1 && policy == OrphanPolicy::EmitOrphan)
-                };
-                let records: Vec<_> = outcome.emitted().map(|r| r.sequence()).collect();
-                assert_eq!(records.len(), emitted);
-                if emitted == 1 {
-                    assert_eq!(records[0], if left.len() == 6 { left } else { right });
-                }
-                assert_eq!(outcome.rejection_count(), failures);
-                assert_eq!(observer.reads_rejected, failures as u64);
-                assert_eq!(
-                    observer
-                        .rejection_counts
-                        .get("too_short")
-                        .copied()
-                        .unwrap_or(0),
-                    failures as u64
-                );
-                assert_eq!(
-                    observer.reads_suppressed,
-                    u64::from(failures == 1 && policy == OrphanPolicy::DropPair)
-                );
+
+                let calls = Cell::new(0);
+                plan.execute(
+                    super::ActiveUnit::Pair(pair(left, right)),
+                    &mut observer,
+                    &mut |outcome: &ExecutionOutcome<'_>, observer: &mut RunObserver| {
+                        calls.set(calls.get() + 1);
+                        let failures = usize::from(left.len() < 6) + usize::from(right.len() < 6);
+                        let emitted = if failures == 0 {
+                            2
+                        } else {
+                            usize::from(failures == 1 && policy == OrphanPolicy::EmitOrphan)
+                        };
+                        let records: Vec<_> = outcome.emitted().map(|r| r.sequence()).collect();
+                        assert_eq!(records.len(), emitted);
+                        if emitted == 1 {
+                            assert_eq!(records[0], if left.len() == 6 { left } else { right });
+                        }
+                        assert_eq!(outcome.rejection_count(), failures);
+                        assert_eq!(observer.reads_rejected, failures as u64);
+                        assert_eq!(
+                            observer
+                                .rejection_counts
+                                .get("too_short")
+                                .copied()
+                                .unwrap_or(0),
+                            failures as u64
+                        );
+                        assert_eq!(
+                            observer.reads_suppressed,
+                            u64::from(failures == 1 && policy == OrphanPolicy::DropPair)
+                        );
+                        Ok(())
+                    },
+                )
+                .expect("ingest");
+                assert_eq!(calls.get(), 1);
             }
         }
     }
@@ -1371,47 +1304,63 @@ mod tests {
 
     #[test]
     fn merged_single_rejection_counts_only_current_record() {
-        let mut plan = Plan::<Logical>::new()
+        let mut plan = Plan::new()
             .step(CollapsePair)
             .step(MinLength::new(6))
             .step(TrimPrefix::new(1))
-            .compile()
+            .build()
             .expect("prepare");
-        let mut arena = TransformArena::new();
+
         let mut observer = RunObserver::new("test".to_owned());
-        let outcome = plan
-            .execute(pair(b"ACGT", b"ACGTAC"), &mut arena, &mut observer)
-            .expect("execute");
-        assert_eq!(outcome.emitted().count(), 0);
-        assert_eq!(outcome.rejection_count(), 1);
-        assert_eq!(observer.reads_rejected, 1);
-        assert_eq!(observer.rejection_counts["too_short"], 1);
-        assert_eq!(observer.reads_suppressed, 0);
-        assert!(!observer.transform_counts.contains_key("trim_prefix"));
+        let calls = Cell::new(0);
+        plan.execute(
+            super::ActiveUnit::Pair(pair(b"ACGT", b"ACGTAC")),
+            &mut observer,
+            &mut |outcome: &ExecutionOutcome<'_>, observer: &mut RunObserver| {
+                calls.set(calls.get() + 1);
+                assert_eq!(outcome.emitted().count(), 0);
+                assert_eq!(outcome.rejection_count(), 1);
+                assert_eq!(observer.reads_rejected, 1);
+                assert_eq!(observer.rejection_counts["too_short"], 1);
+                assert_eq!(observer.reads_suppressed, 0);
+                assert!(!observer.transform_counts.contains_key("trim_prefix"));
+                Ok(())
+            },
+        )
+        .expect("ingest");
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
     fn pair_transform_drop_counts_current_unit_cardinality() {
         for single in [false, true] {
-            let recipe = Plan::<Logical>::new()
-                .step(DropUnit)
-                .step(TrimPrefix::new(1));
-            let mut plan = recipe.compile().expect("prepare");
-            let mut arena = TransformArena::new();
+            let recipe = Plan::new().step(DropUnit).step(TrimPrefix::new(1));
+            let mut plan = recipe.build().expect("prepare");
+
             let mut observer = RunObserver::new("test".to_owned());
-            let outcome = if single {
-                plan.execute(record(b"ACGT"), &mut arena, &mut observer)
+            let unit = if single {
+                super::ActiveUnit::Single(record(b"ACGT"))
             } else {
-                plan.execute(pair(b"ACGT", b"ACGT"), &mut arena, &mut observer)
-            }
-            .expect("execute");
-            assert_eq!(outcome.emitted().count(), 0);
-            assert_eq!(outcome.rejection_count(), 1);
-            let expected = if single { 1 } else { 2 };
-            assert_eq!(observer.reads_rejected, expected);
-            assert_eq!(observer.rejection_counts["dropped"], expected);
-            assert_eq!(observer.reads_suppressed, 0);
-            assert!(observer.transform_counts.is_empty());
+                super::ActiveUnit::Pair(pair(b"ACGT", b"ACGT"))
+            };
+            let calls = Cell::new(0);
+            plan.execute(
+                unit,
+                &mut observer,
+                &mut |outcome: &ExecutionOutcome<'_>, observer: &mut RunObserver| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(outcome.emitted().count(), 0);
+                    assert_eq!(outcome.rejection_count(), 1);
+                    let expected = if single { 1 } else { 2 };
+                    assert_eq!(observer.reads_rejected, expected);
+                    assert_eq!(observer.rejection_counts["dropped"], expected);
+                    assert_eq!(observer.reads_suppressed, 0);
+                    assert!(observer.transform_counts.is_empty());
+                    Ok(())
+                },
+            )
+            .expect("ingest");
+            assert_eq!(calls.get(), 1);
         }
     }
 
@@ -1438,46 +1387,62 @@ mod tests {
     #[test]
     fn whole_pair_rejection_is_atomic_under_both_orphan_policies() {
         for policy in [OrphanPolicy::DropPair, OrphanPolicy::EmitOrphan] {
-            let mut plan = Plan::<Logical>::new()
+            let mut plan = Plan::new()
                 .step(AtomicFilter(false))
                 .step(TrimPrefix::new(1))
                 .orphan_policy(policy)
-                .compile()
+                .build()
                 .expect("prepare");
-            let mut arena = TransformArena::new();
+
             let mut observer = RunObserver::new("test".to_owned());
-            let outcome = plan
-                .execute(pair(b"ACGTAC", b"ACGT"), &mut arena, &mut observer)
-                .expect("execute");
-            assert_eq!(outcome.emitted().count(), 0);
-            assert_eq!(outcome.rejection_count(), 1);
-            assert_eq!(observer.reads_rejected, 2);
-            assert_eq!(observer.rejection_counts["too_short"], 2);
-            assert_eq!(observer.reads_suppressed, 0);
-            assert!(observer.transform_counts.is_empty());
+            let calls = Cell::new(0);
+            plan.execute(
+                super::ActiveUnit::Pair(pair(b"ACGTAC", b"ACGT")),
+                &mut observer,
+                &mut |outcome: &ExecutionOutcome<'_>, observer: &mut RunObserver| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(outcome.emitted().count(), 0);
+                    assert_eq!(outcome.rejection_count(), 1);
+                    assert_eq!(observer.reads_rejected, 2);
+                    assert_eq!(observer.rejection_counts["too_short"], 2);
+                    assert_eq!(observer.reads_suppressed, 0);
+                    assert!(observer.transform_counts.is_empty());
+                    Ok(())
+                },
+            )
+            .expect("ingest");
+            assert_eq!(calls.get(), 1);
         }
     }
 
     #[test]
     fn whole_pair_acceptance_preserves_both_mates() {
         for policy in [OrphanPolicy::DropPair, OrphanPolicy::EmitOrphan] {
-            let mut plan = Plan::<Logical>::new()
+            let mut plan = Plan::new()
                 .step(AtomicFilter(true))
                 .orphan_policy(policy)
-                .compile()
+                .build()
                 .expect("prepare");
-            let mut arena = TransformArena::new();
+
             let mut observer = RunObserver::new("test".to_owned());
-            let outcome = plan
-                .execute(pair(b"ACGTAC", b"ACGT"), &mut arena, &mut observer)
-                .expect("execute");
-            assert_eq!(
-                outcome.emitted().map(|r| r.sequence()).collect::<Vec<_>>(),
-                [b"ACGTAC".as_slice(), b"ACGT".as_slice()]
-            );
-            assert_eq!(outcome.rejection_count(), 0);
-            assert_eq!(observer.reads_rejected, 0);
-            assert_eq!(observer.reads_suppressed, 0);
+            let calls = Cell::new(0);
+            plan.execute(
+                super::ActiveUnit::Pair(pair(b"ACGTAC", b"ACGT")),
+                &mut observer,
+                &mut |outcome: &ExecutionOutcome<'_>, observer: &mut RunObserver| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(
+                        outcome.emitted().map(|r| r.sequence()).collect::<Vec<_>>(),
+                        [b"ACGTAC".as_slice(), b"ACGT".as_slice()]
+                    );
+                    assert_eq!(outcome.rejection_count(), 0);
+                    assert_eq!(observer.reads_rejected, 0);
+                    assert_eq!(observer.reads_suppressed, 0);
+                    Ok(())
+                },
+            )
+            .expect("ingest");
+            assert_eq!(calls.get(), 1);
         }
     }
 
@@ -1501,30 +1466,29 @@ mod tests {
 
     #[test]
     fn prepared_non_sync_workers_have_independent_state_and_accept_borrowed_records() {
-        let recipe = Plan::<Logical>::new().step(StatefulDefinition);
-        let mut first = recipe.compile().expect("prepare");
-        let mut second = recipe.compile().expect("prepare");
+        let recipe = Plan::new().step(StatefulDefinition);
+        let mut first = recipe.build().expect("prepare");
+        let mut second = recipe.build().expect("prepare");
         let sequence = Vec::from(&b"ACGT"[..]);
         let quality = Vec::from(&b"IIII"[..]);
         let record = RecordView::new(b"read", &sequence, &quality);
         for plan in [&mut first, &mut second] {
             let mut observer = RunObserver::new("test".to_owned());
-            let mut arena = TransformArena::new();
-            assert_eq!(
-                plan.execute(record, &mut arena, &mut observer)
-                    .expect("execute")
-                    .emitted()
-                    .count(),
-                1
-            );
-            let mut arena = TransformArena::new();
-            assert_eq!(
-                plan.execute(record, &mut arena, &mut observer)
-                    .expect("execute")
-                    .emitted()
-                    .count(),
-                0
-            );
+
+            for expected in [1, 0] {
+                let calls = Cell::new(0);
+                plan.execute(
+                    super::ActiveUnit::Single(record),
+                    &mut observer,
+                    &mut |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+                        calls.set(calls.get() + 1);
+                        assert_eq!(outcome.emitted().count(), expected);
+                        Ok(())
+                    },
+                )
+                .expect("ingest");
+                assert_eq!(calls.get(), 1);
+            }
         }
     }
 
@@ -1541,6 +1505,232 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(emitted, vec![b"AAAAAA".as_slice(), b"CCCCCC".as_slice()]);
     }
+    struct AlternateBuilder(Plan);
+
+    impl BuildPlan for AlternateBuilder {
+        type Plan = AlternateExecutor;
+
+        fn step<O: PrepareExecutionStep>(self, op: O) -> Self {
+            Self(self.0.step(op))
+        }
+
+        fn read_set_transform<T: PrepareExecutionStep<dyn ReadSetTransform>>(
+            self,
+            transform: T,
+        ) -> Self {
+            Self(self.0.read_set_transform(transform))
+        }
+
+        fn orphan_policy(self, policy: OrphanPolicy) -> Self {
+            Self(self.0.orphan_policy(policy))
+        }
+
+        fn build(&self) -> crate::error::Result<Self::Plan> {
+            Ok(AlternateExecutor {
+                inner: self.0.build()?,
+                calls: 0,
+                finishes: Arc::new(AtomicUsize::new(0)),
+            })
+        }
+    }
+
+    struct AlternateExecutor {
+        inner: ExecutablePlan,
+        calls: usize,
+        finishes: Arc<AtomicUsize>,
+    }
+
+    // Deliberately inherit execute_batch: the default must support non-built-in executors.
+    impl Execute for AlternateExecutor {
+        fn execute(
+            &mut self,
+            unit: super::ActiveUnit<'_>,
+            observer: &mut RunObserver,
+            output: &mut dyn UnitOutput,
+        ) -> crate::error::Result<()> {
+            self.calls += 1;
+            self.inner.execute(unit, observer, output)
+        }
+
+        fn finish(
+            self,
+            observer: &mut RunObserver,
+            output: &mut dyn UnitOutput,
+        ) -> crate::error::Result<Vec<super::ReadSetStats>> {
+            self.finishes.fetch_add(1, Ordering::SeqCst);
+            self.inner.finish(observer, output)
+        }
+    }
+
+    #[test]
+    fn empty_batch_neither_executes_nor_finishes_a_custom_executor() {
+        let mut plan = AlternateBuilder(Plan::new()).build().expect("build");
+        let finishes = Arc::clone(&plan.finishes);
+        let mut observer = RunObserver::new("test".to_owned());
+        let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+            panic!("an empty batch must not produce outcomes")
+        };
+
+        plan.execute_batch([], &mut observer, &mut output)
+            .expect("empty batch");
+
+        assert_eq!(plan.calls, 0);
+        assert_eq!(finishes.load(Ordering::SeqCst), 0);
+        assert_eq!(plan.finish(&mut observer, &mut output).expect("finish"), []);
+        assert_eq!(finishes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn default_batch_preserves_order_and_continues_after_rejection_on_custom_executor() {
+        let mut plan = AlternateBuilder(Plan::new())
+            .min_length(5)
+            .build()
+            .expect("blanket filter extension builds a custom executor");
+        let finishes = Arc::clone(&plan.finishes);
+        let mut observer = RunObserver::new("test".to_owned());
+        let callbacks = Cell::new(0);
+        let mut output = |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+            match callbacks.get() {
+                0 => {
+                    assert_eq!(outcome.rejection_count(), 0);
+                    assert_eq!(
+                        outcome.emitted().map(|r| r.sequence()).collect::<Vec<_>>(),
+                        [b"AAAAAA"]
+                    );
+                }
+                1 => {
+                    assert_eq!(outcome.rejection_count(), 1);
+                    assert_eq!(outcome.emitted().count(), 0);
+                }
+                2 => {
+                    assert_eq!(outcome.rejection_count(), 0);
+                    assert_eq!(
+                        outcome.emitted().map(|r| r.sequence()).collect::<Vec<_>>(),
+                        [b"CCCCCC"]
+                    );
+                }
+                _ => panic!("unexpected extra outcome"),
+            }
+            callbacks.set(callbacks.get() + 1);
+            Ok(())
+        };
+
+        plan.execute_batch(
+            [b"AAAAAA".as_slice(), b"ACGT", b"CCCCCC"]
+                .map(|sequence| super::ActiveUnit::Single(record(sequence))),
+            &mut observer,
+            &mut output,
+        )
+        .expect("rejection is not an execution error");
+
+        assert_eq!(plan.calls, 3);
+        assert_eq!(callbacks.get(), 3);
+        assert_eq!(finishes.load(Ordering::SeqCst), 0);
+        assert_eq!(plan.finish(&mut observer, &mut output).expect("finish"), []);
+        assert_eq!(callbacks.get(), 3);
+        assert_eq!(finishes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn batch_feeds_buffered_stages_without_implicitly_draining_them() {
+        let finishes = Arc::new(AtomicUsize::new(0));
+        let mut plan = Plan::new()
+            .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
+            .build()
+            .expect("build");
+        let mut observer = RunObserver::new("test".to_owned());
+        let callbacks = Cell::new(0);
+        let mut output = |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+            let expected = match callbacks.get() {
+                0 => b"CCCC",
+                1 => b"GGGG",
+                2 => b"AAAA",
+                _ => panic!("unexpected extra outcome"),
+            };
+            assert_eq!(outcome.rejection_count(), 0);
+            assert_eq!(
+                outcome.emitted().map(|r| r.sequence()).collect::<Vec<_>>(),
+                [expected]
+            );
+            callbacks.set(callbacks.get() + 1);
+            Ok(())
+        };
+
+        plan.execute_batch(
+            [b"AAAA", b"CCCC", b"GGGG"].map(|sequence| super::ActiveUnit::Single(record(sequence))),
+            &mut observer,
+            &mut output,
+        )
+        .expect("batch");
+
+        assert_eq!(callbacks.get(), 2);
+        assert_eq!(finishes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            plan.finish(&mut observer, &mut output).expect("finish"),
+            [super::ReadSetStats {
+                ingested: 3,
+                emitted: 3
+            }]
+        );
+        assert_eq!(callbacks.get(), 3);
+        assert_eq!(finishes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn batch_error_leaves_later_inputs_unconsumed_and_poisoned_plan_inert() {
+        let work = Arc::new(AtomicUsize::new(0));
+        let finishes = Arc::new(AtomicUsize::new(0));
+        let mut plan = Plan::new()
+            .read_set_transform(CountingForward(Arc::clone(&work)))
+            .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
+            .build()
+            .expect("build");
+        let mut observer = RunObserver::new("test".to_owned());
+        let callbacks = Cell::new(0);
+        let mut output = |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+            assert_eq!(
+                outcome.emitted().map(|r| r.sequence()).collect::<Vec<_>>(),
+                [b"CCCC"]
+            );
+            callbacks.set(callbacks.get() + 1);
+            Err(InternalError::PlanInvariant {
+                detail: "batch output failure".to_owned(),
+            }
+            .into())
+        };
+        let consumed = Cell::new(0);
+        let mut units = [b"AAAA", b"CCCC", b"GGGG"]
+            .map(|sequence| super::ActiveUnit::Single(record(sequence)))
+            .into_iter()
+            .inspect(|_| consumed.set(consumed.get() + 1));
+
+        assert!(matches!(
+            plan.execute_batch(&mut units, &mut observer, &mut output),
+            Err(RunError::Internal(InternalError::PlanInvariant { detail }))
+                if detail == "batch output failure"
+        ));
+        assert_eq!(consumed.get(), 2);
+        assert_eq!(work.load(Ordering::SeqCst), 2);
+        assert_eq!(callbacks.get(), 1);
+        assert!(matches!(
+            units.next(),
+            Some(super::ActiveUnit::Single(r)) if r.sequence() == b"GGGG"
+        ));
+
+        assert!(
+            plan.execute_batch(
+                [super::ActiveUnit::Single(record(b"TTTT"))],
+                &mut observer,
+                &mut output,
+            )
+            .is_err()
+        );
+        assert!(plan.finish(&mut observer, &mut output).is_err());
+        assert_eq!(work.load(Ordering::SeqCst), 2);
+        assert_eq!(callbacks.get(), 1);
+        assert_eq!(finishes.load(Ordering::SeqCst), 0);
+    }
+
     struct BufferSet {
         held: Vec<Vec<u8>>,
         finishes: Arc<AtomicUsize>,
@@ -1614,73 +1804,83 @@ mod tests {
     #[test]
     fn read_set_runner_composes_owned_delayed_and_immediate_units() {
         let finishes = Arc::new(AtomicUsize::new(0));
-        let recipe = Plan::<Logical>::new()
-            .step(ArenaCopy)
-            .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
-            .step(ArenaCopy)
-            .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
-            .step(ArenaCopy);
-        for _ in 0..2 {
-            let mut plan = recipe.compile().expect("prepare");
-            let mut observer = RunObserver::new("test".to_owned());
-            let mut emitted = Vec::new();
-            let mut terminal = |outcome: &ExecutionOutcome<'_>, observer: &mut RunObserver| {
-                for record in outcome.emitted() {
-                    observer.record_emitted(record.sequence().len());
-                    emitted.push(record.sequence().to_vec());
-                }
-                Ok(())
+        for separated in [false, true] {
+            let recipe = Plan::new()
+                .step(ArenaCopy)
+                .read_set_transform(BufferDefinition(Arc::clone(&finishes)));
+            let recipe = if separated {
+                recipe.step(ArenaCopy)
+            } else {
+                recipe
             };
-            let mut input = b"AAAA".to_vec();
-            let quality = b"IIII";
-            plan.ingest(
-                super::ActiveUnit::Single(RecordView::new(b"x", &input, quality)),
-                &mut observer,
-                &mut terminal,
-            )
-            .expect("first");
-            input.copy_from_slice(b"CCCC");
-            plan.ingest(
-                super::ActiveUnit::Single(RecordView::new(b"x", &input, quality)),
-                &mut observer,
-                &mut terminal,
-            )
-            .expect("second");
-            input.copy_from_slice(b"GGGG");
-            plan.ingest(
-                super::ActiveUnit::Single(RecordView::new(b"x", &input, quality)),
-                &mut observer,
-                &mut terminal,
-            )
-            .expect("third");
-            assert_eq!(observer.reads_emitted, 1);
-            let stats = plan.finish(&mut observer, &mut terminal).expect("finish");
-            assert_eq!(
-                stats,
-                vec![
-                    super::ReadSetStats {
-                        ingested: 3,
-                        emitted: 3
-                    };
-                    2
-                ]
-            );
-            assert_eq!(
-                emitted,
-                [b"GGGG".to_vec(), b"AAAA".to_vec(), b"CCCC".to_vec()]
-            );
-            assert_eq!(observer.transform_counts["copy"], 9);
+            let recipe = recipe
+                .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
+                .step(ArenaCopy);
+            for _ in 0..2 {
+                let mut plan = recipe.build().expect("prepare");
+                let mut observer = RunObserver::new("test".to_owned());
+                let mut emitted = Vec::new();
+                let mut terminal = |outcome: &ExecutionOutcome<'_>, observer: &mut RunObserver| {
+                    for record in outcome.emitted() {
+                        observer.record_emitted(record.sequence().len());
+                        emitted.push(record.sequence().to_vec());
+                    }
+                    Ok(())
+                };
+                let mut input = b"AAAA".to_vec();
+                let quality = b"IIII";
+                plan.execute(
+                    super::ActiveUnit::Single(RecordView::new(b"x", &input, quality)),
+                    &mut observer,
+                    &mut terminal,
+                )
+                .expect("first");
+                input.copy_from_slice(b"CCCC");
+                plan.execute(
+                    super::ActiveUnit::Single(RecordView::new(b"x", &input, quality)),
+                    &mut observer,
+                    &mut terminal,
+                )
+                .expect("second");
+                input.copy_from_slice(b"GGGG");
+                plan.execute(
+                    super::ActiveUnit::Single(RecordView::new(b"x", &input, quality)),
+                    &mut observer,
+                    &mut terminal,
+                )
+                .expect("third");
+                assert_eq!(observer.reads_emitted, 1);
+                let stats = plan.finish(&mut observer, &mut terminal).expect("finish");
+                assert_eq!(
+                    stats,
+                    vec![
+                        super::ReadSetStats {
+                            ingested: 3,
+                            emitted: 3
+                        };
+                        2
+                    ]
+                );
+                assert_eq!(
+                    emitted,
+                    [b"GGGG".to_vec(), b"AAAA".to_vec(), b"CCCC".to_vec()]
+                );
+                assert_eq!(
+                    observer.transform_counts["copy"],
+                    if separated { 9 } else { 6 }
+                );
+            }
         }
-        assert_eq!(finishes.load(Ordering::SeqCst), 4);
+        assert_eq!(finishes.load(Ordering::SeqCst), 8);
     }
 
     #[test]
     fn read_set_empty_finish_and_pair_rejection_reach_terminal() {
         let finishes = Arc::new(AtomicUsize::new(0));
-        let mut plan = Plan::<Logical>::new()
+        let mut plan = Plan::new()
             .step(MinLength::new(6))
             .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
-            .compile()
+            .build()
             .expect("prepare");
         let mut observer = RunObserver::new("test".to_owned());
         let mut rejections = 0;
@@ -1688,7 +1888,7 @@ mod tests {
             rejections += outcome.rejection_count();
             Ok(())
         };
-        plan.ingest(
+        plan.execute(
             super::ActiveUnit::Pair(pair(b"ACGTAC", b"ACGT")),
             &mut observer,
             &mut terminal,
@@ -1703,10 +1903,10 @@ mod tests {
     #[test]
     fn read_set_error_poisoning_skips_all_finalization() {
         let finishes = Arc::new(AtomicUsize::new(0));
-        let mut plan = Plan::<Logical>::new()
+        let mut plan = Plan::new()
             .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
             .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
-            .compile()
+            .build()
             .expect("prepare");
         let mut observer = RunObserver::new("test".to_owned());
         let mut terminal =
@@ -1717,7 +1917,7 @@ mod tests {
                 .into())
             };
         for _ in 0..2 {
-            plan.ingest(
+            plan.execute(
                 super::ActiveUnit::Single(record(b"ACGT")),
                 &mut observer,
                 &mut terminal,
@@ -1725,7 +1925,7 @@ mod tests {
             .expect("ingest");
         }
         assert!(
-            plan.ingest(
+            plan.execute(
                 super::ActiveUnit::Single(record(b"ACGT")),
                 &mut observer,
                 &mut terminal
@@ -1762,10 +1962,10 @@ mod tests {
     #[test]
     fn read_set_finish_failure_does_not_finish_downstream() {
         let finishes = Arc::new(AtomicUsize::new(0));
-        let plan = Plan::<Logical>::new()
+        let plan = Plan::new()
             .read_set_transform(FailingFinish)
             .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
-            .compile()
+            .build()
             .expect("prepare");
         let mut observer = RunObserver::new("test".to_owned());
         let mut terminal = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
@@ -1774,10 +1974,10 @@ mod tests {
     }
     #[test]
     fn read_set_runner_preserves_stream_only_orphan_outcome() {
-        let mut plan = Plan::<Logical>::new()
+        let mut plan = Plan::new()
             .step(MinLength::new(6))
             .orphan_policy(OrphanPolicy::EmitOrphan)
-            .compile()
+            .build()
             .expect("prepare");
         let mut observer = RunObserver::new("test".to_owned());
         let mut seen = None;
@@ -1785,7 +1985,7 @@ mod tests {
             seen = Some((outcome.rejection_count(), outcome.emitted().count()));
             Ok(())
         };
-        plan.ingest(
+        plan.execute(
             super::ActiveUnit::Pair(pair(b"ACGTAC", b"ACGT")),
             &mut observer,
             &mut terminal,
@@ -1794,10 +1994,393 @@ mod tests {
         plan.finish(&mut observer, &mut terminal).expect("finish");
         assert_eq!(seen, Some((1, 1)));
     }
+    struct ForwardSet;
+    impl PrepareExecutionStep<dyn ReadSetTransform> for ForwardSet {
+        fn prepare(&self) -> crate::error::Result<Box<dyn ReadSetTransform>> {
+            Ok(Box::new(Self))
+        }
+    }
+    impl ReadSetTransform for ForwardSet {
+        fn code(&self) -> &'static str {
+            "forward"
+        }
+        fn ingest(
+            &mut self,
+            unit: super::ActiveUnit<'_>,
+            sink: &mut dyn ActiveUnitSink,
+        ) -> crate::error::Result<()> {
+            sink.emit_unit(unit)
+        }
+        fn finish(self: Box<Self>, _: &mut dyn ActiveUnitSink) -> crate::error::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
-    fn read_set_counter_overflow_is_an_error() {
-        let mut count = u64::MAX;
-        assert!(super::increment(&mut count).is_err());
-        assert_eq!(count, u64::MAX);
+    fn boundary_shapes_and_successful_stop() {
+        let empty = Plan::new().build().expect("empty");
+        assert!(empty.steps.is_empty() && empty.boundary.is_none());
+        let plan = Plan::new()
+            .read_set_transform(ForwardSet)
+            .read_set_transform(ForwardSet)
+            .step(MinLength::new(6))
+            .read_set_transform(ForwardSet)
+            .build()
+            .expect("prepare");
+        assert!(plan.steps.is_empty());
+        let first = &plan.boundary.as_ref().expect("leading").downstream;
+        assert!(first.steps.is_empty());
+        let second = &first.boundary.as_ref().expect("consecutive").downstream;
+        assert_eq!(second.steps.len(), 1);
+        let last = &second.boundary.as_ref().expect("trailing").downstream;
+        assert!(last.steps.is_empty() && last.boundary.is_none());
+        let mut plan = plan;
+        let mut observer = RunObserver::new("test".to_owned());
+        let mut seen = Vec::new();
+        let mut output = |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+            seen.push((outcome.rejection_count(), outcome.emitted().count()));
+            Ok(())
+        };
+        plan.execute(
+            super::ActiveUnit::Single(record(b"ACGT")),
+            &mut observer,
+            &mut output,
+        )
+        .expect("stop");
+        plan.execute(
+            super::ActiveUnit::Single(record(b"ACGTAC")),
+            &mut observer,
+            &mut output,
+        )
+        .expect("continue");
+        let counts = plan.finish(&mut observer, &mut output).expect("finish");
+        assert_eq!(seen, [(1, 0), (0, 1)]);
+        assert_eq!(
+            counts,
+            [
+                super::ReadSetStats {
+                    ingested: 2,
+                    emitted: 2
+                },
+                super::ReadSetStats {
+                    ingested: 2,
+                    emitted: 2
+                },
+                super::ReadSetStats {
+                    ingested: 1,
+                    emitted: 1
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn long_chains_drop_iteratively_on_abandonment_and_prepare_failure() {
+        const N: usize = 20000;
+        for fail in [false, true] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let mut plan = Plan::new();
+            for _ in 0..N {
+                plan = plan.read_set_transform(TrackedDefinition {
+                    drops: Arc::clone(&drops),
+                    fail: false,
+                });
+            }
+            if fail {
+                plan = plan.step(TrackedDefinition {
+                    drops: Arc::clone(&drops),
+                    fail: true,
+                });
+            }
+            if fail {
+                assert!(plan.build().is_err());
+            } else {
+                drop(plan.build().expect("prepare"));
+            }
+            assert_eq!(drops.load(Ordering::SeqCst), N + usize::from(fail));
+        }
+    }
+
+    struct CountingForward(Arc<AtomicUsize>);
+    impl PrepareExecutionStep<dyn ReadSetTransform> for CountingForward {
+        fn prepare(&self) -> crate::error::Result<Box<dyn ReadSetTransform>> {
+            Ok(Box::new(Self(Arc::clone(&self.0))))
+        }
+    }
+    impl ReadSetTransform for CountingForward {
+        fn code(&self) -> &'static str {
+            "counting_forward"
+        }
+        fn ingest(
+            &mut self,
+            unit: super::ActiveUnit<'_>,
+            sink: &mut dyn ActiveUnitSink,
+        ) -> crate::error::Result<()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            sink.emit_unit(unit)
+        }
+        fn finish(self: Box<Self>, _: &mut dyn ActiveUnitSink) -> crate::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn counter_overflow_poisoning_preserves_boundary_order() {
+        for emission in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut plan = Plan::new()
+                .read_set_transform(CountingForward(Arc::clone(&calls)))
+                .build()
+                .expect("prepare");
+            let stage = plan.boundary.as_mut().expect("boundary");
+            if emission {
+                stage.stats.emitted = u64::MAX;
+            } else {
+                stage.stats.ingested = u64::MAX;
+            }
+            let mut observer = RunObserver::new("test".to_owned());
+            let outputs = Cell::new(0);
+            let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+                outputs.set(outputs.get() + 1);
+                Ok(())
+            };
+            let error = plan
+                .execute(
+                    super::ActiveUnit::Single(record(b"ACGT")),
+                    &mut observer,
+                    &mut output,
+                )
+                .expect_err("overflow");
+            assert!(
+                matches!(error, RunError::Internal(InternalError::PlanInvariant { detail }) if detail.contains(if emission { "emission count overflow" } else { "ingestion count overflow" }))
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(outputs.get(), usize::from(!emission));
+            let error = plan
+                .execute(
+                    super::ActiveUnit::Single(record(b"ACGT")),
+                    &mut observer,
+                    &mut output,
+                )
+                .expect_err("poisoned");
+            assert!(
+                matches!(error, RunError::Internal(InternalError::PlanInvariant { detail }) if detail == "execution already failed")
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(outputs.get(), usize::from(!emission));
+            assert!(plan.finish(&mut observer, &mut output).is_err());
+        }
+    }
+
+    struct FailingIngest(Arc<AtomicUsize>);
+    impl PrepareExecutionStep for FailingIngest {
+        fn prepare(&self) -> crate::error::Result<Box<dyn super::ExecutionStep>> {
+            Ok(Box::new(Self(Arc::clone(&self.0))))
+        }
+    }
+    impl super::ExecutionStep for FailingIngest {
+        fn apply<'a>(
+            &mut self,
+            _: super::ActiveUnit<'a>,
+            _: &mut super::StepContext<'a, '_>,
+        ) -> crate::error::Result<super::StepOutcome<'a>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(InternalError::PlanInvariant {
+                detail: "step failure".to_owned(),
+            }
+            .into())
+        }
+    }
+    impl PrepareExecutionStep<dyn ReadSetTransform> for FailingIngest {
+        fn prepare(&self) -> crate::error::Result<Box<dyn ReadSetTransform>> {
+            Ok(Box::new(Self(Arc::clone(&self.0))))
+        }
+    }
+    impl ReadSetTransform for FailingIngest {
+        fn code(&self) -> &'static str {
+            "failing_ingest"
+        }
+        fn ingest(
+            &mut self,
+            _: super::ActiveUnit<'_>,
+            _: &mut dyn ActiveUnitSink,
+        ) -> crate::error::Result<()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(InternalError::PlanInvariant {
+                detail: "worker failure".to_owned(),
+            }
+            .into())
+        }
+        fn finish(self: Box<Self>, _: &mut dyn ActiveUnitSink) -> crate::error::Result<()> {
+            panic!("failed worker must not finish")
+        }
+    }
+    #[test]
+    fn step_worker_and_output_errors_poison_execution() {
+        for kind in 0..5 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let finishes = Arc::new(AtomicUsize::new(0));
+            let recipe = match kind {
+                0 => Plan::new().step(FailingIngest(Arc::clone(&calls))),
+                1 => Plan::new()
+                    .read_set_transform(ForwardSet)
+                    .step(FailingIngest(Arc::clone(&calls))),
+                2 => Plan::new().read_set_transform(FailingIngest(Arc::clone(&calls))),
+                3 => Plan::new(),
+                _ => Plan::new()
+                    .step(MinLength::new(6))
+                    .read_set_transform(BufferDefinition(Arc::clone(&finishes))),
+            };
+            let mut plan = recipe.build().expect("prepare");
+            let mut observer = RunObserver::new("test".to_owned());
+            let outputs = Cell::new(0);
+            let mut output =
+                |_: &ExecutionOutcome<'_>, _: &mut RunObserver| -> crate::error::Result<()> {
+                    outputs.set(outputs.get() + 1);
+                    Err(InternalError::PlanInvariant {
+                        detail: "output failure".to_owned(),
+                    }
+                    .into())
+                };
+            let error = plan
+                .execute(
+                    super::ActiveUnit::Single(record(b"ACGT")),
+                    &mut observer,
+                    &mut output,
+                )
+                .expect_err("first failure");
+            let expected = match kind {
+                0 | 1 => "step failure",
+                2 => "worker failure",
+                _ => "output failure",
+            };
+            assert!(
+                matches!(error, RunError::Internal(InternalError::PlanInvariant { detail }) if detail == expected)
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(kind < 3));
+            assert_eq!(outputs.get(), usize::from(kind >= 3));
+            let error = plan
+                .execute(
+                    super::ActiveUnit::Single(record(b"ACGT")),
+                    &mut observer,
+                    &mut output,
+                )
+                .expect_err("poisoned");
+            assert!(
+                matches!(error, RunError::Internal(InternalError::PlanInvariant { detail }) if detail == "execution already failed")
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(kind < 3));
+            assert_eq!(outputs.get(), usize::from(kind >= 3));
+            assert!(plan.finish(&mut observer, &mut output).is_err());
+            assert_eq!(finishes.load(Ordering::SeqCst), 0);
+        }
+    }
+    #[test]
+    fn finish_emission_failure_drops_remaining_workers_without_finishing() {
+        for fail_step in [false, true] {
+            let upstream_finishes = Arc::new(AtomicUsize::new(0));
+            let downstream_finishes = Arc::new(AtomicUsize::new(0));
+            let step_calls = Arc::new(AtomicUsize::new(0));
+            let drops = Arc::new(AtomicUsize::new(0));
+            let recipe =
+                Plan::new().read_set_transform(BufferDefinition(Arc::clone(&upstream_finishes)));
+            let recipe = if fail_step {
+                recipe.step(FailingIngest(Arc::clone(&step_calls)))
+            } else {
+                recipe.step(MinLength::new(6))
+            };
+            let mut execution = recipe
+                .read_set_transform(BufferDefinition(Arc::clone(&downstream_finishes)))
+                .step(TrackedDefinition {
+                    drops: Arc::clone(&drops),
+                    fail: false,
+                })
+                .build()
+                .expect("prepare");
+            let mut observer = RunObserver::new("test".to_owned());
+            let outputs = Cell::new(0);
+            let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+                outputs.set(outputs.get() + 1);
+                Err(InternalError::PlanInvariant {
+                    detail: "finish output failure".to_owned(),
+                }
+                .into())
+            };
+            execution
+                .execute(
+                    super::ActiveUnit::Single(record(b"ACGT")),
+                    &mut observer,
+                    &mut output,
+                )
+                .expect("buffered without downstream work");
+            assert_eq!(outputs.get(), 0);
+            assert_eq!(step_calls.load(Ordering::SeqCst), 0);
+
+            let error = execution
+                .finish(&mut observer, &mut output)
+                .expect_err("finish emission fails");
+            let expected = if fail_step {
+                "step failure"
+            } else {
+                "finish output failure"
+            };
+            assert!(
+                matches!(error, RunError::Internal(InternalError::PlanInvariant { detail }) if detail == expected)
+            );
+            assert_eq!(upstream_finishes.load(Ordering::SeqCst), 1);
+            assert_eq!(downstream_finishes.load(Ordering::SeqCst), 0);
+            assert_eq!(step_calls.load(Ordering::SeqCst), usize::from(fail_step));
+            assert_eq!(outputs.get(), usize::from(!fail_step));
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    struct OrderedDefinition {
+        index: usize,
+        order: Arc<Mutex<Vec<usize>>>,
+        drops: Arc<AtomicUsize>,
+        fail: bool,
+    }
+    impl OrderedDefinition {
+        fn worker(&self) -> crate::error::Result<TrackedWorker> {
+            self.order.lock().expect("lock").push(self.index);
+            let worker = TrackedWorker(Arc::clone(&self.drops));
+            if self.fail {
+                return Err(InternalError::PlanInvariant {
+                    detail: "prepare failure".to_owned(),
+                }
+                .into());
+            }
+            Ok(worker)
+        }
+    }
+    impl PrepareExecutionStep for OrderedDefinition {
+        fn prepare(&self) -> crate::error::Result<Box<dyn super::ExecutionStep>> {
+            Ok(Box::new(self.worker()?))
+        }
+    }
+    impl PrepareExecutionStep<dyn ReadSetTransform> for OrderedDefinition {
+        fn prepare(&self) -> crate::error::Result<Box<dyn ReadSetTransform>> {
+            Ok(Box::new(self.worker()?))
+        }
+    }
+    #[test]
+    fn preparation_follows_source_order_and_cleans_up_on_failure() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let definition = |index, fail| OrderedDefinition {
+            index,
+            fail,
+            order: Arc::clone(&order),
+            drops: Arc::clone(&drops),
+        };
+        let plan = Plan::new()
+            .step(definition(0, false))
+            .read_set_transform(definition(1, false))
+            .step(definition(2, true))
+            .read_set_transform(definition(3, false));
+        assert!(plan.build().is_err());
+        assert_eq!(*order.lock().expect("lock"), [0, 1, 2]);
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
     }
 }

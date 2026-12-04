@@ -164,7 +164,7 @@ mod tests {
     use crate::{
         error::{IndeterminateInputError, MalformedInputError, RunError},
         observer::RunObserver,
-        plan::{EmittedUnit, Execute, Logical, Plan, TransformArena},
+        plan::{ActiveUnit, EmittedUnit, Execute, ExecutionOutcome, Plan},
         record::InputSource,
     };
 
@@ -186,22 +186,28 @@ mod tests {
 
     #[test]
     fn merge_pairs_returns_single_merged_record() {
-        let definition = Plan::<Logical>::new().merge_pairs(MergePairsConfig::default());
+        let definition = Plan::new().merge_pairs(MergePairsConfig::default());
         let mut merge = definition
-            .compile()
+            .build()
             .expect("default libpairassembly configuration should build");
-        let mut arena = TransformArena::new();
         let mut observer = RunObserver::new("test".to_owned());
-
-        let result = merge
-            .execute(pair(), &mut arena, &mut observer)
+        let mut seen = false;
+        merge
+            .execute(
+                ActiveUnit::Pair(pair()),
+                &mut observer,
+                &mut |result: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+                    seen = true;
+                    let EmittedUnit::Single(record) = result.emitted_unit() else {
+                        panic!("overlapping paired-end fixture should merge into one record");
+                    };
+                    assert_eq!(record.header(), b"read-1");
+                    assert_eq!(record.sequence().len(), record.quality().len());
+                    Ok(())
+                },
+            )
             .expect("fixture pair should be valid libpairassembly input");
-
-        let EmittedUnit::Single(record) = result.emitted_unit() else {
-            panic!("overlapping paired-end fixture should merge into one record");
-        };
-        assert_eq!(record.header(), b"read-1");
-        assert_eq!(record.sequence().len(), record.quality().len());
+        assert!(seen);
     }
 
     #[test]
