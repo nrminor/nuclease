@@ -1,6 +1,6 @@
 [package]
 name = "nuclease"
-version = "0.8.0"
+version = "0.9.0"
 description = "Streaming FASTQ preprocessing with Deacon-based read selection"
 authors = ["Nicholas Minor <nrminor@wisc.edu>"]
 edition = "2024"

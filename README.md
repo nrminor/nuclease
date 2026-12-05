@@ -259,10 +259,10 @@ let plan = Plan::new()
     .min_mean_q(cli.min_mean_q)
     .min_entropy(cli.min_entropy)
     .orphan_policy(OrphanPolicy::DropPair)
-    .compile()?;
+    .build()?;
 ```
 
-`compile()` prepares a fresh worker for each operation, so the same plan definition can be compiled more than once. Filters evaluate mates separately by default; override `evaluate_pair` to decide for the whole pair.
+`build()` prepares a fresh worker for each operation, so the same plan definition can be built more than once. Filters evaluate mates separately by default; override `evaluate_pair` to decide for the whole pair.
 
 Transforms that produce mutated versions of the input reads work exactly the same way.
 
@@ -367,7 +367,7 @@ let plan = Plan::new()
     .min_mean_q(cli.min_mean_q)
     .min_entropy(cli.min_entropy)
     .orphan_policy(OrphanPolicy::DropPair)
-    .compile()?;
+    .build()?;
 ```
 
 The transform reports whether it was actually applied. When `applied` is true, the executor records the transform code (`trim_prefix`) in run statistics without the pipeline needing transform-specific accounting.
@@ -433,13 +433,13 @@ impl ReadSetTransform for ReverseWorker {
 }
 ```
 
-Here, `emit_block_reversed` lends each stored unit to `downstream.emit_unit(view)?`, then releases its storage. Neither the buffer nor that helper is shared between compilations.
+Here, `emit_block_reversed` lends each stored unit to `downstream.emit_unit(view)?`, then releases its storage. Neither the buffer nor that helper is shared between builds.
 
 `ingest` receives a borrowed single or complete pair. Process it synchronously, or own its data before returning; never retain parser or transform-arena views. Keep stored pairs atomic and preserve provenance. Bound retained storage or use a spilling implementation. The built-in sorting worker accepts a homogeneous single-source stream; it rejects mixed provenance instead of losing it.
 
 Emit through `downstream.emit_unit(unit)` during ingestion or completion. That sink runs the remaining plan, including later filters and set operations; it is not a direct file writer. It consumes each view synchronously, so an emitted record's storage can be reused after the call returns. Always propagate its errors. For example, a bounded block-reversal operation can emit complete blocks during ingestion and the last partial block at EOF; a global sorter emits only at completion.
 
-The runner finishes workers in plan order only after verified input exhaustion: A's `finish` may feed B's `ingest`, then B's `finish` runs. Consuming `self: Box<Self>` makes a worker one-shot; compile the reusable definition again for another run. Errors abort execution and drop retained resources without semantic draining. `Drop` is cleanup, not another opportunity to emit. Output flushing and report finalization are separate fallible steps.
+The runner finishes workers in plan order only after verified input exhaustion: A's `finish` may feed B's `ingest`, then B's `finish` runs. Consuming `self: Box<Self>` makes a worker one-shot; build the reusable definition again for another run. Errors abort execution and drop retained resources without semantic draining. `Drop` is cleanup, not another opportunity to emit. Output flushing and report finalization are separate fallible steps.
 
 The runner returns successful ingestion/emission counts for each set boundary only after complete successful finalization. Counted emissions precede downstream filtering. These are not general rejection events: only an operation known to remove units without changing their cardinality, such as exact deduplication, can interpret their difference as removals. Ordinary filter rejection outcomes retain their existing reporting path.
 
