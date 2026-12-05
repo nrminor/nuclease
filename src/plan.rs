@@ -277,8 +277,12 @@ enum LogicalPlanItem {
 pub(crate) struct ReadSetStats {
     /// Units successfully accepted by this worker.
     pub ingested: u64,
+    /// Reads successfully accepted by this worker.
+    pub ingested_reads: u64,
     /// Units emitted before downstream filtering or transformation.
     pub emitted: u64,
+    /// Reads emitted before downstream processing.
+    pub emitted_reads: u64,
 }
 
 /// Internal wrapper that turns a filter operation into a runtime step.
@@ -687,18 +691,29 @@ impl Execute for ExecutablePlan {
             let mut sink = ReadSetOutput {
                 downstream: &mut stage.downstream,
                 emitted: &mut stage.stats.emitted,
+                emitted_reads: &mut stage.stats.emitted_reads,
                 observer: context.observer,
                 output,
             };
+            let reads = match &unit {
+                ActiveUnit::Single(_) => 1,
+                ActiveUnit::Pair(_) => 2,
+            };
             stage.worker.ingest(unit, &mut sink)?;
-            stage.stats.ingested = stage.stats.ingested.checked_add(1).ok_or_else(|| {
-                InternalError::PlanInvariant {
-                    detail: format!(
-                        "read-set transform `{}` ingestion count overflow",
-                        stage.worker.code()
-                    ),
-                }
-            })?;
+            let overflow = || InternalError::PlanInvariant {
+                detail: format!(
+                    "read-set transform `{}` ingestion count overflow",
+                    stage.worker.code()
+                ),
+            };
+            let ingested = stage.stats.ingested.checked_add(1).ok_or_else(overflow)?;
+            let ingested_reads = stage
+                .stats
+                .ingested_reads
+                .checked_add(reads)
+                .ok_or_else(overflow)?;
+            stage.stats.ingested = ingested;
+            stage.stats.ingested_reads = ingested_reads;
         } else {
             let emitted = match unit {
                 ActiveUnit::Single(record) => EmittedUnit::Single(record),
@@ -730,6 +745,7 @@ impl Execute for ExecutablePlan {
             let mut sink = ReadSetOutput {
                 downstream: &mut downstream,
                 emitted: &mut stats.emitted,
+                emitted_reads: &mut stats.emitted_reads,
                 observer,
                 output,
             };
@@ -744,18 +760,24 @@ impl Execute for ExecutablePlan {
 struct ReadSetOutput<'a> {
     downstream: &'a mut ExecutablePlan,
     emitted: &'a mut u64,
+    emitted_reads: &'a mut u64,
     observer: &'a mut RunObserver,
     output: &'a mut dyn UnitOutput,
 }
 
 impl ActiveUnitSink for ReadSetOutput<'_> {
     fn emit_unit(&mut self, unit: ActiveUnit<'_>) -> Result<()> {
-        *self.emitted =
-            self.emitted
-                .checked_add(1)
-                .ok_or_else(|| InternalError::PlanInvariant {
-                    detail: "read-set emission count overflow".to_owned(),
-                })?;
+        let reads = match &unit {
+            ActiveUnit::Single(_) => 1,
+            ActiveUnit::Pair(_) => 2,
+        };
+        let overflow = || InternalError::PlanInvariant {
+            detail: "read-set emission count overflow".to_owned(),
+        };
+        let emitted = self.emitted.checked_add(1).ok_or_else(overflow)?;
+        let emitted_reads = self.emitted_reads.checked_add(reads).ok_or_else(overflow)?;
+        *self.emitted = emitted;
+        *self.emitted_reads = emitted_reads;
         self.downstream.execute(unit, self.observer, self.output)
     }
 }
@@ -1090,7 +1112,9 @@ mod tests {
             plan.finish(&mut observer, &mut terminal).expect("finish"),
             [super::ReadSetStats {
                 ingested: 1,
-                emitted: 0
+                ingested_reads: 1,
+                emitted: 0,
+                emitted_reads: 0,
             }]
         );
     }
@@ -1669,7 +1693,9 @@ mod tests {
             plan.finish(&mut observer, &mut output).expect("finish"),
             [super::ReadSetStats {
                 ingested: 3,
-                emitted: 3
+                ingested_reads: 3,
+                emitted: 3,
+                emitted_reads: 3,
             }]
         );
         assert_eq!(callbacks.get(), 3);
@@ -1856,7 +1882,9 @@ mod tests {
                     vec![
                         super::ReadSetStats {
                             ingested: 3,
-                            emitted: 3
+                            ingested_reads: 3,
+                            emitted: 3,
+                            emitted_reads: 3,
                         };
                         2
                     ]
@@ -2017,6 +2045,83 @@ mod tests {
     }
 
     #[test]
+    fn mixed_boundary_counts_precede_downstream_orphan_filtering() {
+        let mut plan = Plan::new()
+            .read_set_transform(ForwardSet)
+            .step(MinLength::new(6))
+            .step(ArenaCopy)
+            .read_set_transform(ForwardSet)
+            .orphan_policy(OrphanPolicy::EmitOrphan)
+            .build()
+            .expect("prepare");
+        let mut observer = RunObserver::new("test".to_owned());
+        let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
+        plan.execute(
+            super::ActiveUnit::Single(record(b"ACGTAC")),
+            &mut observer,
+            &mut output,
+        )
+        .expect("single");
+        plan.execute(
+            super::ActiveUnit::Pair(pair(b"ACGTAC", b"ACGT")),
+            &mut observer,
+            &mut output,
+        )
+        .expect("pair");
+        let counts = plan.finish(&mut observer, &mut output).expect("finish");
+        assert_eq!(
+            counts,
+            [
+                super::ReadSetStats {
+                    ingested: 2,
+                    ingested_reads: 3,
+                    emitted: 2,
+                    emitted_reads: 3
+                },
+                super::ReadSetStats {
+                    ingested: 2,
+                    ingested_reads: 2,
+                    emitted: 2,
+                    emitted_reads: 2
+                },
+            ]
+        );
+        assert_eq!(observer.reads_rejected, 1);
+        assert_eq!(observer.rejection_counts["too_short"], 1);
+    }
+
+    #[test]
+    fn orphan_rejection_survives_forward_and_buffer_boundaries() {
+        let mut plan = Plan::new()
+            .step(MinLength::new(6))
+            .read_set_transform(ForwardSet)
+            .read_set_transform(BufferDefinition(Arc::new(AtomicUsize::new(0))))
+            .orphan_policy(OrphanPolicy::EmitOrphan)
+            .build()
+            .expect("prepare");
+        let mut observer = RunObserver::new("test".to_owned());
+        let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
+        plan.execute(
+            super::ActiveUnit::Pair(pair(b"ACGTAC", b"ACGT")),
+            &mut observer,
+            &mut output,
+        )
+        .expect("pair");
+        let counts = plan.finish(&mut observer, &mut output).expect("finish");
+        assert_eq!(
+            counts,
+            [super::ReadSetStats {
+                ingested: 1,
+                ingested_reads: 1,
+                emitted: 1,
+                emitted_reads: 1
+            }; 2]
+        );
+        assert_eq!(observer.reads_rejected, 1);
+        assert_eq!(observer.rejection_counts["too_short"], 1);
+    }
+
+    #[test]
     fn boundary_shapes_and_successful_stop() {
         let empty = Plan::new().build().expect("empty");
         assert!(empty.steps.is_empty() && empty.boundary.is_none());
@@ -2060,15 +2165,21 @@ mod tests {
             [
                 super::ReadSetStats {
                     ingested: 2,
-                    emitted: 2
+                    ingested_reads: 2,
+                    emitted: 2,
+                    emitted_reads: 2,
                 },
                 super::ReadSetStats {
                     ingested: 2,
-                    emitted: 2
+                    ingested_reads: 2,
+                    emitted: 2,
+                    emitted_reads: 2,
                 },
                 super::ReadSetStats {
                     ingested: 1,
-                    emitted: 1
+                    ingested_reads: 1,
+                    emitted: 1,
+                    emitted_reads: 1,
                 }
             ]
         );
@@ -2126,17 +2237,20 @@ mod tests {
 
     #[test]
     fn counter_overflow_poisoning_preserves_boundary_order() {
-        for emission in [false, true] {
+        for (emission, reads_counter) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
             let calls = Arc::new(AtomicUsize::new(0));
             let mut plan = Plan::new()
                 .read_set_transform(CountingForward(Arc::clone(&calls)))
                 .build()
                 .expect("prepare");
             let stage = plan.boundary.as_mut().expect("boundary");
-            if emission {
-                stage.stats.emitted = u64::MAX;
-            } else {
-                stage.stats.ingested = u64::MAX;
+            match (emission, reads_counter) {
+                (true, false) => stage.stats.emitted = u64::MAX,
+                (true, true) => stage.stats.emitted_reads = u64::MAX,
+                (false, false) => stage.stats.ingested = u64::MAX,
+                (false, true) => stage.stats.ingested_reads = u64::MAX,
             }
             let mut observer = RunObserver::new("test".to_owned());
             let outputs = Cell::new(0);
@@ -2156,6 +2270,20 @@ mod tests {
             );
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert_eq!(outputs.get(), usize::from(!emission));
+            let stats = plan.boundary.as_ref().expect("boundary").stats;
+            if emission {
+                assert_eq!(stats.emitted, if reads_counter { 0 } else { u64::MAX });
+                assert_eq!(
+                    stats.emitted_reads,
+                    if reads_counter { u64::MAX } else { 0 }
+                );
+            } else {
+                assert_eq!(stats.ingested, if reads_counter { 0 } else { u64::MAX });
+                assert_eq!(
+                    stats.ingested_reads,
+                    if reads_counter { u64::MAX } else { 0 }
+                );
+            }
             let error = plan
                 .execute(
                     super::ActiveUnit::Single(record(b"ACGT")),

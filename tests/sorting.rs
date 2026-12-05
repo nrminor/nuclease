@@ -452,25 +452,205 @@ fn sort_resource_overrides_require_an_explicit_set_operation() {
 }
 
 #[test]
-fn merge_conflicts_with_sort_and_dedup_before_input_or_output_open() {
+fn merge_and_sort_keep_merged_singles_and_complete_unmerged_pairs() {
     let temp = tempdir().expect("tempdir");
-    let output_path = temp.path().join("output.fastq");
+    let input = temp.path().join("pairs.fastq");
+    let report = temp.path().join("summary.json");
+    fs::write(&input, mixed_merge_fixture()).expect("input");
+
+    let output = records(&successful_stdout(run_merge(
+        &input,
+        &["--sort", "--summary", report.to_str().expect("path")],
+    )));
+
+    assert_eq!(output.len(), 6);
+    assert_eq!(sequence(&output[0]), "AAAAAAAAAAAA");
+    assert_eq!(sequence(&output[1]), "CCCCCCCCCCCC");
+    assert_eq!(sequence(&output[2]), "AAAAAAAAAAAA");
+    assert_eq!(sequence(&output[3]), "CCCCCCCCCCCC");
+    assert_eq!(
+        sequence(&output[4]),
+        "ACGTTGCAGTACGATCGTACGGAATTCGCCGATGACTGACCTAGGTCAGTACGATC"
+    );
+    assert_eq!(sequence(&output[5]), sequence(&output[4]));
+    for pair in output[..4].chunks_exact(2) {
+        assert_eq!(
+            pair[0].lines().next().expect("R1").trim_end_matches("/1"),
+            pair[1].lines().next().expect("R2").trim_end_matches("/2"),
+            "sorting cannot mix mates between equal-sequence pairs"
+        );
+        assert_eq!(pair[0].lines().nth(3), Some("IIIIIIIIIIII"));
+        assert_eq!(pair[1].lines().nth(3), Some("JJJJJJJJJJJJ"));
+    }
+    let mut merged_names: Vec<_> = output[4..]
+        .iter()
+        .map(|record| record.lines().next().expect("merged header"))
+        .collect();
+    merged_names.sort_unstable();
+    assert_eq!(merged_names, ["@merged-a", "@merged-z"]);
+    assert_mixed_merge_counts(&summary(&report), false);
+}
+
+#[test]
+fn merge_and_dedup_remove_one_merged_read_and_one_whole_pair_once() {
+    let temp = tempdir().expect("tempdir");
+    let input = temp.path().join("pairs.fastq");
+    let report = temp.path().join("summary.json");
+    fs::write(&input, mixed_merge_fixture()).expect("input");
+    let mut dedup_output = None;
+
+    for flags in [vec!["--dedup"], vec!["--sort", "--dedup"]] {
+        let mut args = flags;
+        args.extend(["--summary", report.to_str().expect("path")]);
+        let output = successful_stdout(run_merge(&input, &args));
+        let actual = records(&output);
+        assert_eq!(actual.len(), 3);
+        assert_eq!(actual[0], "@pair-a/1\nAAAAAAAAAAAA\n+\nIIIIIIIIIIII\n");
+        assert_eq!(actual[1], "@pair-a/2\nCCCCCCCCCCCC\n+\nJJJJJJJJJJJJ\n");
+        assert_eq!(actual[2].lines().next(), Some("@merged-a"));
+        assert_eq!(
+            sequence(&actual[2]),
+            "ACGTTGCAGTACGATCGTACGGAATTCGCCGATGACTGACCTAGGTCAGTACGATC"
+        );
+        assert_mixed_merge_counts(&summary(&report), true);
+        if let Some(expected) = &dedup_output {
+            assert_eq!(&output, expected, "both flags must not add a second pass");
+        }
+        dedup_output = Some(output);
+    }
+}
+
+fn assert_mixed_merge_counts(report: &Value, dedup: bool) {
+    assert_eq!(report["reads_seen"], 8);
+    assert_eq!(report["reads_emitted"], if dedup { 3 } else { 6 });
+    assert_eq!(report["reads_rejected"], if dedup { 3 } else { 0 });
+    assert_eq!(report["reads_suppressed"], 0);
+    assert_eq!(report["pairs_seen"], 4);
+    // A successfully merged single is still one emitted pair group.
+    assert_eq!(report["pairs_emitted"], if dedup { 2 } else { 4 });
+    assert_eq!(report["pairs_rejected"], if dedup { 2 } else { 0 });
+    let breakdown = report["rejection_breakdown"].as_array().expect("breakdown");
+    assert_eq!(breakdown.len(), usize::from(dedup));
+    if dedup {
+        assert_eq!(breakdown[0]["code"], "duplicate");
+        assert_eq!(breakdown[0]["count"], 3);
+    }
+}
+
+#[test]
+fn merge_with_set_operations_reports_missing_input_without_a_success_summary() {
+    let temp = tempdir().expect("tempdir");
+    let input = temp.path().join("missing.fastq");
+    let report = temp.path().join("summary.json");
     for flag in ["--sort", "--dedup"] {
-        fs::write(&output_path, b"sentinel").expect("sentinel");
-        let output = nuclease()
-            .args(["--in", "missing.fastq", "--paired", "--merge-pairs", flag])
-            .arg("--out")
-            .arg(&output_path)
-            .output()
-            .expect("run");
+        let output = run_merge(&input, &[flag, "--summary", report.to_str().expect("path")]);
         assert_eq!(
             output.status.code(),
-            Some(2),
-            "{flag}: {}",
+            Some(66),
+            "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(fs::read(&output_path).expect("output"), b"sentinel");
+        assert!(output.stdout.is_empty());
+        assert!(!report.exists());
     }
+}
+
+#[test]
+fn invalid_pair_after_mixed_merge_units_never_drains_buffered_output_or_writes_summary() {
+    let temp = tempdir().expect("tempdir");
+    let input = temp.path().join("pairs.fastq");
+    let report = temp.path().join("summary.json");
+    let invalid_report = temp.path().join("invalid.jsonl");
+    let spill = temp.path().join("spill");
+    fs::create_dir(&spill).expect("spill directory");
+    for suffix in [
+        "@orphan/1\nAAAA\n+\nIIII\n",
+        "@left/1\nAAAA\n+\nIIII\n@wrong/2\nCCCC\n+\nIIII\n",
+    ] {
+        fs::write(&input, format!("{}{suffix}", mixed_merge_fixture())).expect("input");
+        for flag in ["--sort", "--dedup"] {
+            let output = run_merge(
+                &input,
+                &[
+                    flag,
+                    "--summary",
+                    report.to_str().expect("path"),
+                    "--invalid-input-report",
+                    invalid_report.to_str().expect("path"),
+                    "--sort-temp-dir",
+                    spill.to_str().expect("path"),
+                ],
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(65),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                output.stdout.is_empty(),
+                "failed admission cannot drain valid mixed units"
+            );
+            assert!(
+                !report.exists(),
+                "failed admission cannot publish a success summary"
+            );
+            let event: Value = serde_json::from_str(
+                fs::read_to_string(&invalid_report)
+                    .expect("invalid report")
+                    .trim(),
+            )
+            .expect("event");
+            assert_eq!(event["continued"], false);
+            assert_eq!(
+                event["kind"],
+                if suffix.starts_with("@orphan") {
+                    "missing_mate"
+                } else {
+                    "pair_identifier_mismatch"
+                }
+            );
+            assert_eq!(fs::read_dir(&spill).expect("spill directory").count(), 0);
+        }
+    }
+}
+
+fn mixed_merge_fixture() -> String {
+    // Mergeable reverse-complement and unmergeable homopolymer fixtures from tests/cli.rs.
+    let mut fixture = String::new();
+    for name in ["merged-z", "merged-a"] {
+        writeln!(fixture, "@{name}/1\nACGTTGCAGTACGATCGTACGGAATTCGCCGATGACTGACCTAGGTCAGTACGATC\n+\nIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\n@{name}/2\nGATCGTACTGACCTAGGTCAGTCATCGGCGAATTCCGTACGATCGTACTGCAACGT\n+\nIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII").expect("merged fixture");
+    }
+    for name in ["pair-z", "pair-a"] {
+        writeln!(
+            fixture,
+            "@{name}/1\nAAAAAAAAAAAA\n+\nIIIIIIIIIIII\n@{name}/2\nCCCCCCCCCCCC\n+\nJJJJJJJJJJJJ"
+        )
+        .expect("unmerged fixture");
+    }
+    fixture
+}
+
+fn run_merge(input: &Path, args: &[&str]) -> Output {
+    nuclease()
+        .arg("--in")
+        .arg(input)
+        .args([
+            "--paired",
+            "--merge-pairs",
+            "--adapter-preset",
+            "none",
+            "--min-length",
+            "1",
+            "--min-mean-q",
+            "0",
+            "--trim-min-q",
+            "0",
+            "-qqq",
+        ])
+        .args(args)
+        .output()
+        .expect("run merging")
 }
 
 fn spill_fixture() -> String {

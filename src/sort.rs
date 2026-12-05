@@ -11,10 +11,10 @@ use spillover::{
 };
 use spillover_bio::{
     Builder, ReadPair, SeqRecord, SeqRecordParts,
-    codec::{KeyedDryIceCodec, PairCodec},
+    codec::{KeyedDryIceCodec, OrphanPairCodec},
     key::PackedSequenceKey,
     radix::RadixThenRefine,
-    sort::{PairSequenceOrder, RecordDedup, SequenceOrder},
+    sort::{ILLUMINA_ORPHAN_PAIR_ORDER, OrphanPairSequenceOrder, RecordDedup, SequenceOrder},
 };
 
 use crate::{
@@ -34,10 +34,11 @@ type SingleSorter = Sorter<
     Keyed,
     ByteLimit,
 >;
+type StoredPair = ReadPair<SeqRecord, Option<SeqRecord>>;
 type PairSorter = Sorter<
-    ReadPair<SeqRecord>,
-    PairSequenceOrder<38>,
-    PairCodec<KeyCodec>,
+    StoredPair,
+    OrphanPairSequenceOrder<38>,
+    OrphanPairCodec<KeyCodec>,
     (),
     NoDedup,
     Sequential,
@@ -45,7 +46,7 @@ type PairSorter = Sorter<
     ByteLimit,
 >;
 
-/// Reusable definition of one homogeneous sort and optional deduplication stage.
+/// Reusable sorting and optional deduplication stage for singles or paired-stream units.
 ///
 /// Every admitted record must have the same provenance, including both mates;
 /// a stream with no provenance is also supported.
@@ -112,7 +113,7 @@ impl PrepareExecutionStep<dyn ReadSetTransform> for SortConfig {
         let storage = if self.paired {
             SortStorage::Pair(
                 Builder::new()
-                    .sort_by_illumina_pairs()
+                    .sort_by(ILLUMINA_ORPHAN_PAIR_ORDER)
                     .measured_budget(self.memory_budget)
                     .merge_config(merge)
                     .build(),
@@ -194,35 +195,27 @@ impl ReadSetTransform for SortWorker {
     }
 
     fn ingest(&mut self, unit: ActiveUnit<'_>, _downstream: &mut dyn ActiveUnitSink) -> Result<()> {
-        match unit {
-            ActiveUnit::Single(record) => {
-                if !matches!(self.storage, SortStorage::Single(_)) {
-                    return Err(invariant(
-                        "sort received a single record in a paired stream",
-                    ));
-                }
-                self.check_source(record.source())?;
-                let SortStorage::Single(sorter) = &mut self.storage else {
-                    unreachable!()
-                };
+        let (first, second) = match unit {
+            ActiveUnit::Single(record) => (record, None),
+            ActiveUnit::Pair(pair) => (pair.left(), Some(pair.right())),
+        };
+        if second.is_some() && matches!(self.storage, SortStorage::Single(_)) {
+            return Err(invariant("sort received a pair in a single stream"));
+        }
+        self.check_source(first.source())?;
+        if let Some(second) = second {
+            self.check_source(second.source())?;
+        }
+
+        match &mut self.storage {
+            SortStorage::Single(sorter) => sorter
+                .push(owned(first))
+                .map_err(|error| sort_error("ingest", error)),
+            SortStorage::Pair(sorter) => {
+                let stored = ReadPair::from_optional_mates(Some(owned(first)), second.map(owned))
+                    .ok_or_else(|| invariant("nonempty execution unit became empty"))?;
                 sorter
-                    .push(owned(record))
-                    .map_err(|error| sort_error("ingest", error))
-            }
-            ActiveUnit::Pair(pair) => {
-                if !matches!(self.storage, SortStorage::Pair(_)) {
-                    return Err(invariant("sort received a pair in a single stream"));
-                }
-                self.check_source(pair.left().source())?;
-                self.check_source(pair.right().source())?;
-                let SortStorage::Pair(sorter) = &mut self.storage else {
-                    unreachable!()
-                };
-                sorter
-                    .push(ReadPair::from_mates(
-                        owned(pair.left()),
-                        owned(pair.right()),
-                    ))
+                    .push(stored)
                     .map_err(|error| sort_error("ingest", error))
             }
         }
@@ -255,18 +248,23 @@ impl ReadSetTransform for SortWorker {
                     .finish()
                     .map_err(|error| sort_error("finish", error))?;
                 let algorithm = dedup.then(|| {
-                    AdjacentDedup::new(|a: &ReadPair<SeqRecord>, b: &ReadPair<SeqRecord>| {
+                    AdjacentDedup::new(|a: &StoredPair, b: &StoredPair| {
                         a.r1().sequence() == b.r1().sequence()
-                            && a.r2().sequence() == b.r2().sequence()
+                            && a.r2().as_ref().map(SeqRecord::sequence)
+                                == b.r2().as_ref().map(SeqRecord::sequence)
                     })
                 });
                 Deduplicated::new(output, algorithm)
                     .visit_items(|pair| {
                         let left = view(pair.r1(), source);
-                        let right = view(pair.r2(), source);
-                        downstream.emit_unit(ActiveUnit::Pair(RecordPair::from_preserved_mates(
-                            left, right,
-                        )))
+                        let unit = match pair.r2().as_ref() {
+                            Some(right) => ActiveUnit::Pair(RecordPair::from_preserved_mates(
+                                left,
+                                view(right, source),
+                            )),
+                            None => ActiveUnit::Single(left),
+                        };
+                        downstream.emit_unit(unit)
                     })
                     .map_err(map_visit)
             }
@@ -281,7 +279,12 @@ mod tests {
     use super::SortConfig;
     use crate::{
         error::{InternalError, Result, RunError},
-        plan::{ActiveUnit, ActiveUnitSink, PrepareExecutionStep},
+        filter::MinLengthFilter,
+        observer::RunObserver,
+        plan::{
+            ActiveUnit, ActiveUnitSink, BuildPlan, Execute, OrphanPolicy, Plan,
+            PrepareExecutionStep,
+        },
         record::{InputSource, RecordPair, RecordView},
     };
 
@@ -330,6 +333,184 @@ mod tests {
             dedup,
             memory_budget: 140_000,
             temp_dir: None,
+        }
+    }
+
+    #[test]
+    fn mixed_units_deduplicate_atomically_and_distinguish_absent_mates() {
+        for dedup in [false, true] {
+            let dir = tempfile::tempdir().expect("temporary directory");
+            let mut cfg = config(true, dedup);
+            cfg.memory_budget = 1;
+            cfg.temp_dir = Some(dir.path().to_owned());
+            let mut worker = cfg.prepare().expect("prepare");
+            let mut output = Collect::default();
+            for (name, first, second) in [
+                ("pair", b"AA".as_slice(), Some(b"CC".as_slice())),
+                ("single", b"AA", None),
+                ("empty", b"AA", Some(b"")),
+                ("reverse", b"CC", Some(b"AA")),
+                ("pair-copy", b"AA", Some(b"CC")),
+                ("single-copy", b"AA", None),
+            ] {
+                let first = RecordView::new(name.as_bytes(), first, b"II");
+                let unit = match second {
+                    Some(sequence) => ActiveUnit::Pair(RecordPair::from_preserved_mates(
+                        first,
+                        RecordView::new(name.as_bytes(), sequence, &b"II"[..sequence.len()]),
+                    )),
+                    None => ActiveUnit::Single(first),
+                };
+                worker.ingest(unit, &mut output).expect("mixed ingest");
+            }
+            assert!(output.units.is_empty(), "sorting defers output");
+            assert!(std::fs::read_dir(dir.path()).expect("runs").count() > 1);
+            worker.finish(&mut output).expect("finish");
+            let shapes: Vec<_> = output
+                .units
+                .iter()
+                .map(|unit| {
+                    (
+                        unit[0].1.as_slice(),
+                        unit.get(1).map(|read| read.1.as_slice()),
+                    )
+                })
+                .collect();
+            let single = (b"AA".as_slice(), None);
+            let empty = (b"AA".as_slice(), Some(b"".as_slice()));
+            let pair = (b"AA".as_slice(), Some(b"CC".as_slice()));
+            let reverse = (b"CC".as_slice(), Some(b"AA".as_slice()));
+            if dedup {
+                assert_eq!(shapes, [single, empty, pair, reverse]);
+            } else {
+                assert_eq!(shapes, [single, single, empty, pair, pair, reverse]);
+            }
+            assert_eq!(std::fs::read_dir(dir.path()).expect("cleanup").count(), 0);
+        }
+    }
+
+    #[test]
+    fn mixed_spills_preserve_payloads_sources_and_first_sorted_representatives() {
+        let mut previous = None;
+        for memory_budget in [1, 8 * 1024 * 1024] {
+            let dir = tempfile::tempdir().expect("temporary directory");
+            let mut cfg = config(true, true);
+            cfg.memory_budget = memory_budget;
+            cfg.temp_dir = Some(dir.path().to_owned());
+            let mut worker = cfg.prepare().expect("prepare");
+            let mut output = Collect::default();
+            let source = InputSource::LocalInterleavedPaired {
+                input: Path::new("paired.fastq"),
+            };
+            for (name, mate, base, quality) in [
+                ("single-loser", None, b'A', b'I'),
+                ("pair-loser/1", Some("pair-loser/2"), b'A', b'I'),
+                ("orphan/2", None, b'T', b'J'),
+                ("pair-winner/1", Some("pair-winner/2"), b'A', b'!'),
+                ("single-winner", None, b'A', b'!'),
+            ] {
+                let sequence = vec![base; 40_000];
+                let qualities = vec![quality; sequence.len()];
+                let second_sequence = vec![b'C'; sequence.len()];
+                let first =
+                    RecordView::new(name.as_bytes(), &sequence, &qualities).with_source(source);
+                let unit = match mate {
+                    Some(name) => ActiveUnit::Pair(RecordPair::from_preserved_mates(
+                        first,
+                        RecordView::new(name.as_bytes(), &second_sequence, &qualities)
+                            .with_source(source),
+                    )),
+                    None => ActiveUnit::Single(first),
+                };
+                worker.ingest(unit, &mut output).expect("mixed ingest");
+            }
+            if memory_budget == 1 {
+                assert!(std::fs::read_dir(dir.path()).expect("runs").count() > 1);
+            }
+            assert!(output.units.is_empty());
+            worker.finish(&mut output).expect("finish");
+            let names: Vec<_> = output
+                .units
+                .iter()
+                .flatten()
+                .map(|r| r.0.as_slice())
+                .collect();
+            assert_eq!(
+                names,
+                [
+                    b"single-winner".as_slice(),
+                    b"pair-winner/1",
+                    b"pair-winner/2",
+                    b"orphan/2"
+                ]
+            );
+            let fields: Vec<_> = output
+                .units
+                .iter()
+                .flatten()
+                .map(|r| (&r.1, &r.2))
+                .collect();
+            for ((sequence, quality), (base, score)) in
+                fields
+                    .into_iter()
+                    .zip([(b'A', b'!'), (b'A', b'!'), (b'C', b'!'), (b'T', b'J')])
+            {
+                assert_eq!(sequence, &vec![base; 40_000]);
+                assert_eq!(quality, &vec![score; 40_000]);
+            }
+            assert_eq!(output.sources, vec![Some(format!("{source:?}")); 4]);
+            assert_eq!(std::fs::read_dir(dir.path()).expect("cleanup").count(), 0);
+            if let Some(expected) = previous {
+                assert_eq!(output.units, expected);
+            }
+            previous = Some(output.units);
+        }
+    }
+
+    #[test]
+    fn filter_survivors_cross_spilled_sorting_with_the_existing_orphan_policy() {
+        for policy in [OrphanPolicy::DropPair, OrphanPolicy::EmitOrphan] {
+            let dir = tempfile::tempdir().expect("temporary directory");
+            let mut cfg = config(true, true);
+            cfg.memory_budget = 1;
+            cfg.temp_dir = Some(dir.path().to_owned());
+            let mut plan = Plan::new()
+                .min_length(2)
+                .orphan_policy(policy)
+                .read_set_transform(cfg)
+                .build()
+                .expect("plan");
+            let mut observer = RunObserver::new("orphan-test".into());
+            let mut sequences = Vec::new();
+            let mut output = |outcome: &crate::plan::ExecutionOutcome<'_>, _: &mut RunObserver| {
+                sequences.extend(outcome.emitted().map(|r| r.sequence().to_vec()));
+                Ok(())
+            };
+            for (left, right) in [(b"AA".as_slice(), b"C".as_slice()), (b"A", b"TT")] {
+                // Bare identifiers do not encode mate side; both survivor paths must work.
+                let pair = RecordPair::try_new(
+                    RecordView::new(b"read", left, &b"II"[..left.len()]).into(),
+                    RecordView::new(b"read", right, &b"II"[..right.len()]).into(),
+                )
+                .expect("pair");
+                plan.execute(ActiveUnit::Pair(pair), &mut observer, &mut output)
+                    .expect("filter and sort");
+            }
+            let counts = plan.finish(&mut observer, &mut output).expect("finish");
+            assert_eq!(counts.len(), 1);
+            assert_eq!(observer.reads_rejected, 2);
+            if policy == OrphanPolicy::EmitOrphan {
+                assert_eq!(sequences, [b"AA".to_vec(), b"TT".to_vec()]);
+                assert_eq!(counts[0].ingested_reads, 2);
+                assert_eq!(counts[0].emitted_reads, 2);
+                assert_eq!(observer.reads_suppressed, 0);
+            } else {
+                assert!(sequences.is_empty());
+                assert_eq!(counts[0].ingested_reads, 0);
+                assert_eq!(counts[0].emitted_reads, 0);
+                assert_eq!(observer.reads_suppressed, 2);
+            }
+            assert_eq!(std::fs::read_dir(dir.path()).expect("cleanup").count(), 0);
         }
     }
 
@@ -497,6 +678,82 @@ mod tests {
         )
         .expect("pair");
         assert!(worker.ingest(ActiveUnit::Pair(pair), &mut output).is_err());
+    }
+
+    #[test]
+    fn mixed_spill_drain_stops_at_the_first_sink_error_and_cleans_up() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let mut cfg = config(true, true);
+        cfg.memory_budget = 1;
+        cfg.temp_dir = Some(dir.path().to_owned());
+        let mut plan = Plan::new().read_set_transform(cfg).build().expect("plan");
+        let mut observer = RunObserver::new("sink-error".into());
+        let mut calls = 0;
+        let mut accepted = Vec::new();
+        let mut output = |outcome: &crate::plan::ExecutionOutcome<'_>, _: &mut RunObserver| {
+            calls += 1;
+            if calls == 2 {
+                return Err(super::invariant("mixed sink failure"));
+            }
+            accepted.extend(outcome.emitted().map(|r| r.sequence().to_vec()));
+            Ok(())
+        };
+        for unit in [
+            ActiveUnit::Single(RecordView::new(b"first", b"AA", b"II")),
+            ActiveUnit::Pair(RecordPair::from_preserved_mates(
+                RecordView::new(b"pair/1", b"CC", b"II"),
+                RecordView::new(b"pair/2", b"GG", b"II"),
+            )),
+            ActiveUnit::Single(RecordView::new(b"last", b"TT", b"II")),
+        ] {
+            plan.execute(unit, &mut observer, &mut output)
+                .expect("execute");
+        }
+        assert!(std::fs::read_dir(dir.path()).expect("runs").count() > 1);
+        let error = plan
+            .finish(&mut observer, &mut output)
+            .expect_err("sink failure");
+        assert!(matches!(error,
+            RunError::Internal(InternalError::PlanInvariant { detail })
+                if detail == "mixed sink failure"
+        ));
+        assert_eq!(calls, 2);
+        assert_eq!(accepted, [b"AA".to_vec()]);
+        assert_eq!(std::fs::read_dir(dir.path()).expect("cleanup").count(), 0);
+    }
+
+    #[test]
+    fn mixed_storage_rejects_source_changes_and_differing_mate_sources() {
+        let absent = RecordView::new(b"read", b"AA", b"II");
+        let a = absent.with_source(InputSource::LocalInterleavedPaired {
+            input: Path::new("a.fastq"),
+        });
+        let b = absent.with_source(InputSource::LocalInterleavedPaired {
+            input: Path::new("b.fastq"),
+        });
+        let pair = |left, right| ActiveUnit::Pair(RecordPair::from_preserved_mates(left, right));
+        for (first, next) in [
+            (ActiveUnit::Single(a), pair(b, b)),
+            (pair(a, a), ActiveUnit::Single(b)),
+            (ActiveUnit::Single(absent), pair(a, a)),
+            (pair(a, a), ActiveUnit::Single(absent)),
+            (pair(absent, absent), ActiveUnit::Single(a)),
+            (ActiveUnit::Single(a), pair(absent, absent)),
+            (ActiveUnit::Single(a), pair(a, b)),
+            (ActiveUnit::Single(absent), pair(absent, a)),
+        ] {
+            let mut worker = config(true, false).prepare().expect("prepare");
+            let mut output = Collect::default();
+            worker.ingest(first, &mut output).expect("initial source");
+            let error = worker
+                .ingest(next, &mut output)
+                .expect_err("source changed");
+            assert!(matches!(error,
+                RunError::Internal(InternalError::PlanInvariant { detail })
+                    if detail == "sort received records with differing input provenance"
+            ));
+            assert!(output.units.is_empty());
+        }
     }
 
     #[test]

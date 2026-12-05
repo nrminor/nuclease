@@ -222,12 +222,6 @@ impl TryFrom<&Cli> for RunConfig {
     type Error = crate::error::RunError;
     fn try_from(cli: &Cli) -> Result<Self> {
         let sorting = cli.sorting.sort || cli.sorting.dedup;
-        // TEMPORARY UPSTREAM LIMITATION: merging can mix singles and complete pairs.
-        // Remove this guard when suitable upstream mixed-unit support is integrated,
-        // including merged singles: https://github.com/nrminor/spillover/issues/15
-        if sorting && cli.merge_pairs {
-            return Err(UsageError::MergeWithSorting.into());
-        }
         if !sorting
             && (cli.sorting.sort_memory_mib.is_some() || cli.sorting.sort_temp_dir.is_some())
         {
@@ -320,9 +314,15 @@ impl RunConfig {
                 detail: "sorting emitted more units than it received".to_owned(),
             }
         })?;
+        let removed_reads = counts
+            .ingested_reads
+            .checked_sub(counts.emitted_reads)
+            .ok_or_else(|| InternalError::PlanInvariant {
+                detail: "sorting emitted more reads than it received".to_owned(),
+            })?;
         if sorting.dedup {
-            observer.record_duplicates(removed, paired)?;
-        } else if removed != 0 {
+            observer.record_duplicates(removed, removed_reads, paired)?;
+        } else if removed != 0 || removed_reads != 0 {
             return Err(InternalError::PlanInvariant {
                 detail: "sorting without deduplication removed units".to_owned(),
             }
@@ -2212,6 +2212,28 @@ mod tests {
     }
 
     #[test]
+    fn mixed_duplicate_completion_uses_actual_read_counts() -> Result<()> {
+        let mut cli = test_cli();
+        cli.sorting.dedup = true;
+        let config = RunConfig::try_from(&cli)?;
+        let mut observer = RunObserver::new("mixed".to_owned());
+        config.record_sort_completion(
+            &[ReadSetStats {
+                ingested: 5,
+                ingested_reads: 7,
+                emitted: 2,
+                emitted_reads: 3,
+            }],
+            true,
+            &mut observer,
+        )?;
+        assert_eq!(observer.reads_rejected, 4);
+        assert_eq!(observer.pairs_rejected, 3);
+        assert_eq!(observer.rejection_counts["duplicate"], 4);
+        Ok(())
+    }
+
+    #[test]
     fn dedup_boundary_counts_exclude_downstream_single_read_rejections() -> Result<()> {
         let mut cli = test_cli();
         cli.sorting.dedup = true;
@@ -2249,7 +2271,9 @@ mod tests {
             counts,
             [ReadSetStats {
                 ingested: 4,
-                emitted: 3
+                ingested_reads: 4,
+                emitted: 3,
+                emitted_reads: 3,
             }]
         );
         assert_eq!(emitted, [b"AAA".to_vec(), b"CCC".to_vec()]);
@@ -2305,7 +2329,9 @@ mod tests {
             counts,
             [ReadSetStats {
                 ingested: 4,
-                emitted: 3
+                ingested_reads: 8,
+                emitted: 3,
+                emitted_reads: 6,
             }]
         );
         assert_eq!(observer.pairs_rejected, 1);

@@ -1777,6 +1777,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha2-const"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbb83f144cbda94be5d2278400eee9e0a03eb68b5504349943655b7b1603c4af"
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1831,9 +1837,9 @@ dependencies = [
 
 [[package]]
 name = "spillover"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39c7f38848d6215abdb7ae54f8493c3ad50830ee2649183c33e13c3d545ebfd3"
+checksum = "3c32885ed0faa8930b5730150ec31fa6ece2c9399b947aeb4b496e1ec24f71a3"
 dependencies = [
  "get-size2",
  "tempfile",
@@ -1842,13 +1848,14 @@ dependencies = [
 
 [[package]]
 name = "spillover-bio"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ece5cb0d22e915b45253903c3d8004fb004484d18fd6cc74d179ff7d109544f4"
+checksum = "1773a5a318360a84699aeab4656c4a1d5ea1d03a3309c5a4ac5e3f0d05d19780"
 dependencies = [
  "bitnuc",
  "dryice-bio",
  "get-size2",
+ "sha2-const",
  "spillover",
 ]
 

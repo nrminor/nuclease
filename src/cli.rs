@@ -441,12 +441,8 @@ and verifies files that are read to completion. Use -v to show reconnects."
 #[derive(Clone, Debug, Default, Args)]
 pub struct SortArgs {
     /// Sort sequences after preprocessing without removing duplicates.
-    // TEMPORARY UPSTREAM LIMITATION: merging can produce singles mixed with complete pairs.
-    // Remove the merge conflict when upstream support for that stream is integrated,
-    // including singles produced by merging: https://github.com/nrminor/spillover/issues/15
     #[arg(
         long,
-        conflicts_with = "merge_pairs",
         help_heading = "Sorting",
         long_help = "Sort post-preprocessing reads using Spillover's accelerated sequence order, keeping complete pairs together. Preserves duplicates. This is not a read-name, coordinate, or raw-byte lexicographic sort. With --passthrough, skip ordinary preprocessing but still sort."
     )]
@@ -455,7 +451,6 @@ pub struct SortArgs {
     /// Sort and remove exact-sequence duplicates, retaining the first sorted representative.
     #[arg(
         long,
-        conflicts_with = "merge_pairs",
         help_heading = "Sorting",
         long_help = "Sort and remove exact sequence-byte duplicates after preprocessing. Pair identity uses the ordered R1 and R2 sequences. Names and qualities do not define duplicates. Retains the first sorted complete representative, not necessarily the first input or highest quality. Implies sorting; combining with --sort adds no extra pass. With --passthrough, skip ordinary preprocessing but still deduplicate."
     )]
@@ -704,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn sorting_rejects_invalid_budgets_and_merging() {
+    fn sorting_rejects_invalid_budgets() {
         for budget in ["0", "-1", "1.5", "1GiB", "18446744073709551615"] {
             assert!(
                 Cli::try_parse_from([
@@ -718,6 +713,10 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn sorting_allows_merging_but_not_split_merge_output() {
         for flag in ["--sort", "--dedup"] {
             assert!(
                 Cli::try_parse_from([
@@ -727,6 +726,21 @@ mod tests {
                     "--paired",
                     "--merge-pairs",
                     flag,
+                ])
+                .is_ok()
+            );
+            assert!(
+                Cli::try_parse_from([
+                    "nuclease",
+                    "--in",
+                    "reads.fastq",
+                    "--paired",
+                    "--merge-pairs",
+                    flag,
+                    "--out1",
+                    "r1.fastq",
+                    "--out2",
+                    "r2.fastq",
                 ])
                 .is_err()
             );

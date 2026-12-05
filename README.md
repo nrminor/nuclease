@@ -127,7 +127,7 @@ Duplicate identity ignores names and qualities: one exact sequence for singles, 
 
 The default modeled sorting budget is 1024 MiB. `--sort-memory-mib` accepts a positive integer and is **not a process-RSS cap**: parser/output buffers, merge cursors, retained capacity, and oversized records can add memory beyond it. `--sort-temp-dir` selects the spill directory; otherwise Spillover chooses the default temporary location. Both overrides require `--sort` or `--dedup`. Neither is a disk-space limit or crash-recovery guarantee. Sorting delays output until input has been consumed; temporary-file and downstream failures remain fatal, and partial output from a failed run is not complete.
 
-Sorting and deduplication currently accept homogeneous singles or complete pairs. They reject `--merge-pairs` before opening input/output because partial merging can mix singles and pairs. This temporary restriction will be removed when suitable [upstream mixed-unit support](https://github.com/nrminor/spillover/issues/15) is integrated, including merged singles.
+Sorting and deduplication accept singles, complete pairs, and paired streams containing singles produced by preprocessing. They can be combined with `--merge-pairs` using single-stream output. Complete pairs remain atomic; a single never duplicates a complete pair, even when its sequence matches one mate. Singles are compared by sequence regardless of how they were produced.
 
 ### Input and output behavior
 
@@ -435,13 +435,13 @@ impl ReadSetTransform for ReverseWorker {
 
 Here, `emit_block_reversed` lends each stored unit to `downstream.emit_unit(view)?`, then releases its storage. Neither the buffer nor that helper is shared between builds.
 
-`ingest` receives a borrowed single or complete pair. Process it synchronously, or own its data before returning; never retain parser or transform-arena views. Keep stored pairs atomic and preserve provenance. Bound retained storage or use a spilling implementation. The built-in sorting worker accepts a homogeneous single-source stream; it rejects mixed provenance instead of losing it.
+`ingest` receives a borrowed single or complete pair. Process it synchronously, or own its data before returning; never retain parser or transform-arena views. Keep stored pairs atomic and preserve provenance. Bound retained storage or use a spilling implementation. The built-in sorting worker accepts singles within a paired stream but requires common input provenance; it rejects mixed provenance instead of losing it.
 
 Emit through `downstream.emit_unit(unit)` during ingestion or completion. That sink runs the remaining plan, including later filters and set operations; it is not a direct file writer. It consumes each view synchronously, so an emitted record's storage can be reused after the call returns. Always propagate its errors. For example, a bounded block-reversal operation can emit complete blocks during ingestion and the last partial block at EOF; a global sorter emits only at completion.
 
 The runner finishes workers in plan order only after verified input exhaustion: A's `finish` may feed B's `ingest`, then B's `finish` runs. Consuming `self: Box<Self>` makes a worker one-shot; build the reusable definition again for another run. Errors abort execution and drop retained resources without semantic draining. `Drop` is cleanup, not another opportunity to emit. Output flushing and report finalization are separate fallible steps.
 
-The runner returns successful ingestion/emission counts for each set boundary only after complete successful finalization. Counted emissions precede downstream filtering. These are not general rejection events: only an operation known to remove units without changing their cardinality, such as exact deduplication, can interpret their difference as removals. Ordinary filter rejection outcomes retain their existing reporting path.
+The runner returns successful ingestion/emission counts for units and reads at each set boundary only after complete successful finalization. Counted emissions precede downstream filtering. These are not general rejection events: only an operation known to remove units without changing their cardinality, such as exact deduplication, can interpret their difference as removals. Ordinary filter rejection outcomes retain their existing reporting path.
 
 The runtime plan boxes each prepared worker once and dispatches ingestion and emission dynamically. That representation permits new operation types without editing a closed operation catalog and matches ordinary runtime steps. It does not allocate a new worker or sink for every read. The runner owns per-chain scratch storage and reborrows the observer sequentially; operation authors do not manage those lifetimes or create another executor.
 

@@ -474,16 +474,19 @@ impl RunObserver {
     }
 
     /// Commit duplicate removals after a successful, fully drained deduplication stage.
-    pub(crate) fn record_duplicates(&mut self, units: u64, paired: bool) -> Result<()> {
+    pub(crate) fn record_duplicates(&mut self, units: u64, reads: u64, paired: bool) -> Result<()> {
+        if reads < units || reads - units > units {
+            return Err(InternalError::PlanInvariant {
+                detail: "invalid duplicate removal counts".to_owned(),
+            }
+            .into());
+        }
         if units == 0 {
             return Ok(());
         }
         let overflow = || InternalError::PlanInvariant {
             detail: "duplicate rejection count overflow".to_owned(),
         };
-        let reads = units
-            .checked_mul(if paired { 2 } else { 1 })
-            .ok_or_else(overflow)?;
         let reads_rejected = self
             .reads_rejected
             .checked_add(reads)
@@ -626,10 +629,14 @@ mod tests {
     #[test]
     fn duplicate_accounting_counts_units_without_suppressing_mates() {
         let mut observer = RunObserver::new("test".to_owned());
-        observer.record_duplicates(0, true).expect("zero removals");
+        observer
+            .record_duplicates(0, 0, true)
+            .expect("zero removals");
         assert!(observer.rejection_counts.is_empty());
-        observer.record_duplicates(2, false).expect("two singles");
-        observer.record_duplicates(3, true).expect("three pairs");
+        observer
+            .record_duplicates(2, 2, false)
+            .expect("two singles");
+        observer.record_duplicates(3, 6, true).expect("three pairs");
         assert_eq!(observer.reads_rejected, 8);
         assert_eq!(observer.pairs_rejected, 3);
         assert_eq!(observer.rejection_counts["duplicate"], 8);
@@ -640,16 +647,33 @@ mod tests {
     fn duplicate_accounting_overflow_leaves_all_counters_unchanged() {
         let mut observer = RunObserver::new("test".to_owned());
         observer
-            .record_duplicates(1, false)
+            .record_duplicates(1, 1, false)
             .expect("initial removal");
         observer.pairs_rejected = u64::MAX;
-        assert!(observer.record_duplicates(1, true).is_err());
+        assert!(observer.record_duplicates(1, 2, true).is_err());
         assert_eq!(observer.reads_rejected, 1);
         assert_eq!(observer.pairs_rejected, u64::MAX);
         assert_eq!(observer.rejection_counts["duplicate"], 1);
-        assert!(observer.record_duplicates(u64::MAX, true).is_err());
+        assert!(
+            observer
+                .record_duplicates(u64::MAX, u64::MAX, true)
+                .is_err()
+        );
         assert_eq!(observer.reads_rejected, 1);
         assert_eq!(observer.rejection_counts["duplicate"], 1);
+    }
+
+    #[test]
+    fn duplicate_accounting_validates_counts_without_overflow() {
+        let mut observer = RunObserver::new("test".to_owned());
+        assert!(observer.record_duplicates(0, 1, true).is_err());
+        assert!(observer.record_duplicates(2, 1, true).is_err());
+        assert!(observer.record_duplicates(2, 5, true).is_err());
+        assert!(observer.rejection_counts.is_empty());
+        observer
+            .record_duplicates(u64::MAX, u64::MAX, false)
+            .expect("maximum singles");
+        assert_eq!(observer.reads_rejected, u64::MAX);
     }
 
     #[derive(Debug)]

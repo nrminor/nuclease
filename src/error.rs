@@ -690,8 +690,6 @@ enum AccessionSyntaxProblem {
 /// Semantically invalid selections discovered after successful CLI parsing or input resolution.
 #[derive(Debug, Error)]
 pub(crate) enum UsageError {
-    #[error("--merge-pairs cannot yet be combined with --sort or --dedup")]
-    MergeWithSorting,
     #[error("sorting resource overrides require --sort or --dedup")]
     SortResourcesWithoutOperation,
     #[error("sorting memory must be a positive integer in MiB that fits the platform byte limit")]
