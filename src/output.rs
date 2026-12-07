@@ -7,8 +7,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(feature = "cli")]
 use clap::ValueEnum;
 use flate2::{Compression, write::GzEncoder};
+use serde::Deserialize;
 use thiserror::Error;
 
 use crate::{
@@ -230,19 +232,25 @@ fn infer_encoding_from_path(path: &Path) -> OutputEncoding {
 }
 
 /// Output record format.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+#[derive(Copy, Clone, Debug, Deserialize, Eq, PartialEq)]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
+#[serde(rename_all = "lowercase")]
 pub enum OutputFormat {
     /// Emit FASTQ records with qualities.
     Fastq,
+
     /// Emit FASTA records without qualities.
     Fasta,
 }
 
 /// Output encoding wrapped around the selected output format.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+#[derive(Copy, Clone, Debug, Deserialize, Eq, PartialEq)]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
+#[serde(rename_all = "lowercase")]
 pub enum OutputEncoding {
     /// Plain uncompressed bytes.
     Plain,
+
     /// Gzip-compressed bytes.
     Gzip,
 }
@@ -1227,6 +1235,34 @@ mod tests {
         error::{IoError, OutputDestination, RunError, UsageError},
         record::RecordView,
     };
+
+    #[test]
+    fn output_selection_json_uses_cli_tokens() {
+        for (input, expected) in [
+            ("\"fastq\"", OutputFormat::Fastq),
+            ("\"fasta\"", OutputFormat::Fasta),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<OutputFormat>(input)
+                    .expect("known output format should deserialize"),
+                expected
+            );
+        }
+
+        for (input, expected) in [
+            ("\"plain\"", OutputEncoding::Plain),
+            ("\"gzip\"", OutputEncoding::Gzip),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<OutputEncoding>(input)
+                    .expect("known output encoding should deserialize"),
+                expected
+            );
+        }
+
+        assert!(serde_json::from_str::<OutputFormat>("\"FASTQ\"").is_err());
+        assert!(serde_json::from_str::<OutputEncoding>("\"gz\"").is_err());
+    }
 
     struct BrokenPipeWriter;
 

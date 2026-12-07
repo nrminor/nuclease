@@ -692,8 +692,10 @@ enum AccessionSyntaxProblem {
 pub(crate) enum UsageError {
     #[error("sorting resource overrides require --sort or --dedup")]
     SortResourcesWithoutOperation,
+
     #[error("sorting memory must be a positive integer in MiB that fits the platform byte limit")]
     SortMemoryBudget,
+
     #[error("invalid index construction parameters k={k}, w={w}")]
     IndexParameters {
         k: u8,
@@ -701,18 +703,36 @@ pub(crate) enum UsageError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+
     #[error("enrichment and depletion must not use the same source file: {enrich}, {deplete}")]
     SameSelectionSource { enrich: PathBuf, deplete: PathBuf },
+
     #[error(
         "saving the {role} index requires a reference source, not a prebuilt index or an absent source"
     )]
     SaveRequiresReference { role: &'static str },
+
     #[error("saved index destination already exists: {path}")]
     IndexDestinationExists { path: PathBuf },
+
     #[error("saved index destination {path} collides with another output {other}")]
     IndexOutputCollision { path: PathBuf, other: PathBuf },
+
     #[error("{role} minimizer hit threshold must be at least 1")]
     ZeroSelectionThreshold { role: &'static str },
+
+    #[error("an explicit {role} hit threshold requires a {role} source")]
+    SelectionThresholdRequiresSource { role: &'static str },
+
+    #[error("an explicit selection policy requires both enrichment and depletion sources")]
+    SelectionPolicyRequiresSources,
+
+    #[error("passthrough cannot be combined with {operation}")]
+    PassthroughConflict { operation: &'static str },
+
+    #[error("skipping invalid input requires a complete invalid-input report")]
+    SkipRequiresReport,
+
     #[error(
         "paired output paths imply different encodings\n\
          out1: {out1} ({encoding1})\n\

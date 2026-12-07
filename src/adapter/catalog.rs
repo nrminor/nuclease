@@ -1,34 +1,63 @@
 //! Structured metadata for curated adapter sequence catalogs.
 
+#[cfg(feature = "cli")]
 use clap::ValueEnum;
+use serde::Deserialize;
 
 use super::catalogs;
 
 /// Adapter trimming presets exposed by the CLI.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
+#[serde(rename_all = "kebab-case")]
 pub enum AdapterPreset {
     /// Do not trim adapters.
     None,
+
     /// Trim Illumina `TruSeq` adapter overlap.
-    #[value(name = "illumina-truseq", alias = "illumina-tru-seq")]
+    #[cfg_attr(
+        feature = "cli",
+        value(name = "illumina-truseq", alias = "illumina-tru-seq")
+    )]
+    #[serde(rename = "illumina-truseq", alias = "illumina-tru-seq")]
     IlluminaTruSeq,
+
     /// Trim Illumina Nextera/tagmentation adapter overlap.
-    #[value(name = "illumina-nextera", alias = "illumina-tagmentation")]
+    #[cfg_attr(
+        feature = "cli",
+        value(name = "illumina-nextera", alias = "illumina-tagmentation")
+    )]
+    #[serde(alias = "illumina-tagmentation")]
     IlluminaNextera,
+
     /// Trim Illumina `TruSeq` small RNA adapter overlap.
-    #[value(name = "illumina-truseq-small-rna", alias = "illumina-small-rna")]
+    #[cfg_attr(
+        feature = "cli",
+        value(name = "illumina-truseq-small-rna", alias = "illumina-small-rna")
+    )]
+    #[serde(rename = "illumina-truseq-small-rna", alias = "illumina-small-rna")]
     IlluminaTruSeqSmallRna,
+
     /// Trim Illumina stranded RNA ligation adapter overlap.
-    #[value(name = "illumina-stranded-rna-ligation")]
+    #[cfg_attr(feature = "cli", value(name = "illumina-stranded-rna-ligation"))]
     IlluminaStrandedRnaLigation,
+
     /// Trim Illumina `ScriptSeq`/`TruSeq` methylation adapter overlap.
-    #[value(name = "illumina-scriptseq-truseq-methylation")]
+    #[cfg_attr(feature = "cli", value(name = "illumina-scriptseq-truseq-methylation"))]
+    #[serde(rename = "illumina-scriptseq-truseq-methylation")]
     IlluminaScriptSeqTruSeqMethylation,
+
     /// Trim MGI/BGI/DNBSEQ short-read adapter overlap.
-    #[value(name = "mgi-dnbseq", alias = "mgi-bgi", alias = "bgi-dnbseq")]
+    #[cfg_attr(
+        feature = "cli",
+        value(name = "mgi-dnbseq", alias = "mgi-bgi", alias = "bgi-dnbseq")
+    )]
+    #[serde(rename = "mgi-dnbseq", alias = "mgi-bgi", alias = "bgi-dnbseq")]
     MgiDnbSeq,
+
     /// Trim `QIAseq` miRNA adapter overlap.
-    #[value(name = "qiaseq-mirna", alias = "qiaseq")]
+    #[cfg_attr(feature = "cli", value(name = "qiaseq-mirna", alias = "qiaseq"))]
+    #[serde(rename = "qiaseq-mirna", alias = "qiaseq")]
     QiaSeqMirna,
 }
 
@@ -406,7 +435,55 @@ pub(crate) struct SourceRef {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "cli")]
+    use clap::ValueEnum;
+
     use super::{AdapterPreset, DnaSequence, MatchGeometry, SequenceRole, catalogs};
+
+    #[test]
+    fn preset_json_names_match_cli_names_and_aliases() {
+        let cases = [
+            ("none", AdapterPreset::None),
+            ("illumina-truseq", AdapterPreset::IlluminaTruSeq),
+            ("illumina-tru-seq", AdapterPreset::IlluminaTruSeq),
+            ("illumina-nextera", AdapterPreset::IlluminaNextera),
+            ("illumina-tagmentation", AdapterPreset::IlluminaNextera),
+            (
+                "illumina-truseq-small-rna",
+                AdapterPreset::IlluminaTruSeqSmallRna,
+            ),
+            ("illumina-small-rna", AdapterPreset::IlluminaTruSeqSmallRna),
+            (
+                "illumina-stranded-rna-ligation",
+                AdapterPreset::IlluminaStrandedRnaLigation,
+            ),
+            (
+                "illumina-scriptseq-truseq-methylation",
+                AdapterPreset::IlluminaScriptSeqTruSeqMethylation,
+            ),
+            ("mgi-dnbseq", AdapterPreset::MgiDnbSeq),
+            ("mgi-bgi", AdapterPreset::MgiDnbSeq),
+            ("bgi-dnbseq", AdapterPreset::MgiDnbSeq),
+            ("qiaseq-mirna", AdapterPreset::QiaSeqMirna),
+            ("qiaseq", AdapterPreset::QiaSeqMirna),
+        ];
+
+        for (name, expected) in cases {
+            assert_eq!(
+                serde_json::from_str::<AdapterPreset>(&format!("\"{name}\""))
+                    .expect("known adapter name should deserialize"),
+                expected
+            );
+
+            #[cfg(feature = "cli")]
+            assert_eq!(
+                AdapterPreset::from_str(name, false).expect("known adapter name should parse"),
+                expected
+            );
+        }
+
+        assert!(serde_json::from_str::<AdapterPreset>("\"IlluminaTruSeq\"").is_err());
+    }
 
     #[test]
     fn all_non_none_presets_have_catalog_entries() {

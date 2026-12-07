@@ -9,8 +9,9 @@ use needletail::{
 use std::{fs::File, marker::PhantomData, path::PathBuf, time::Instant};
 
 use crate::{
-    adapter::{AdapterPreset, TrimAdaptersTransform},
-    cli::{AdmissionPolicy, Cli, Ingress, UiPolicy},
+    adapter::TrimAdaptersTransform,
+    cli::{Cli, Ingress, UiPolicy},
+    config::{AdmissionPolicy, ProcessingContext, ProcessingSettings},
     ena::{Accession, EnaClient, EnaInput},
     error::{
         self, InputOrigin, InternalError, PairConstructionError, PairedInputLayout, Result,
@@ -25,7 +26,7 @@ use crate::{
     pair_merge::MergePairsTransform,
     plan::{ActiveUnit, BuildPlan, ExecutablePlan, Execute, OrphanPolicy, Plan, ReadSetStats},
     progress::ProgressReporter,
-    quality::{QualityBinCount, QualityBinTransform, QualityTrimTransform},
+    quality::{QualityBinTransform, QualityTrimTransform},
     record::{InputSource, LeftMate, MateRecord, MateSide, RecordPair, RecordView, RightMate},
     report::{self, RunContext as RunSummaryContext, RunLayout},
     sort::SortConfig,
@@ -198,21 +199,9 @@ type SingleEndContext = RunContext<SingleEnd>;
 type PairedEndContext = RunContext<PairedEnd>;
 
 struct RunConfig {
+    processing: ProcessingSettings,
     selection: Option<MinimizerFilter>,
-    min_length: usize,
-    max_ns: usize,
-    min_mean_q: f64,
-    min_entropy: f64,
-    trim_min_q: u8,
-    bin_qualities: Option<QualityBinCount>,
-    adapter_preset: AdapterPreset,
-    merge_pairs: bool,
-    passthrough: bool,
     sorting: Option<SortConfig>,
-    merge_min_overlap: usize,
-    merge_max_mismatch_rate: f32,
-    merge_min_correction_delta_q: u8,
-    admission_policy: AdmissionPolicy,
     progress_every: u64,
     summary: Option<PathBuf>,
     invalid_input_report: Option<PathBuf>,
@@ -220,13 +209,21 @@ struct RunConfig {
 
 impl TryFrom<&Cli> for RunConfig {
     type Error = crate::error::RunError;
+
     fn try_from(cli: &Cli) -> Result<Self> {
-        let sorting = cli.sorting.sort || cli.sorting.dedup;
+        cli.processing.validate(ProcessingContext {
+            enrichment: cli.enrich_index.is_some(),
+            depletion: cli.deplete_index.is_some(),
+            invalid_input_report: cli.invalid_input_report.is_some(),
+        })?;
+
+        let sorting = cli.processing.sort || cli.processing.dedup;
         if !sorting
             && (cli.sorting.sort_memory_mib.is_some() || cli.sorting.sort_temp_dir.is_some())
         {
             return Err(UsageError::SortResourcesWithoutOperation.into());
         }
+
         let sort_memory_bytes = cli
             .sorting
             .sort_memory_mib
@@ -234,13 +231,15 @@ impl TryFrom<&Cli> for RunConfig {
             .checked_mul(1024 * 1024)
             .filter(|bytes| *bytes > 0)
             .ok_or(UsageError::SortMemoryBudget)?;
+
         Ok(Self {
+            processing: cli.processing.clone(),
             selection: MinimizerFilter::builder()
                 .enrich_index(cli.enrich_index.as_deref())
-                .enrich_min_hits(cli.enrich_min_hits)
+                .enrich_min_hits(cli.processing.enrich_min_hits)
                 .deplete_index(cli.deplete_index.as_deref())
-                .deplete_min_hits(cli.deplete_min_hits)
-                .policy(cli.selection_policy)
+                .deplete_min_hits(cli.processing.deplete_min_hits)
+                .policy(cli.processing.selection_policy)
                 .construction_parameters(cli.index_kmer_length, cli.index_window_size)
                 .save_enrich_index(
                     cli.save_enrich_index
@@ -259,25 +258,12 @@ impl TryFrom<&Cli> for RunConfig {
                     cli.summary.as_deref(),
                     cli.invalid_input_report.as_deref(),
                 ])?,
-            min_length: cli.min_length,
-            max_ns: cli.max_ns,
-            min_mean_q: cli.min_mean_q,
-            min_entropy: cli.min_entropy,
-            trim_min_q: cli.trim_min_q,
-            bin_qualities: cli.bin_qualities,
-            adapter_preset: cli.adapter_preset,
-            merge_pairs: cli.merge_pairs,
-            passthrough: cli.passthrough,
             sorting: sorting.then(|| SortConfig {
                 paired: false,
                 memory_budget: sort_memory_bytes,
                 temp_dir: cli.sorting.sort_temp_dir.clone(),
-                dedup: cli.sorting.dedup,
+                dedup: cli.processing.dedup,
             }),
-            merge_min_overlap: cli.merge_min_overlap,
-            merge_max_mismatch_rate: cli.merge_max_mismatch_rate,
-            merge_min_correction_delta_q: cli.merge_min_correction_delta_q,
-            admission_policy: cli.on_invalid_input,
             progress_every: cli.progress_every,
             summary: cli.summary.clone(),
             invalid_input_report: cli.invalid_input_report.clone(),
@@ -296,11 +282,13 @@ impl RunConfig {
             if counts.is_empty() {
                 return Ok(());
             }
+
             return Err(InternalError::PlanInvariant {
                 detail: "unexpected read-set statistics in an ordinary CLI plan".to_owned(),
             }
             .into());
         };
+
         // This CLI plan installs exactly one combined sorting/optional-dedup stage.
         // Boundary counts are not a rejection protocol for arbitrary set operations.
         let [counts] = counts else {
@@ -309,6 +297,7 @@ impl RunConfig {
             }
             .into());
         };
+
         let removed = counts.ingested.checked_sub(counts.emitted).ok_or_else(|| {
             InternalError::PlanInvariant {
                 detail: "sorting emitted more units than it received".to_owned(),
@@ -328,68 +317,106 @@ impl RunConfig {
             }
             .into());
         }
+
         Ok(())
     }
 
     fn validate_layout(&self, layout: RunLayout) -> Result<()> {
-        if self.merge_pairs && layout == RunLayout::Single {
-            return Err(UsageError::MergeRequiresPairedInput.into());
-        }
+        self.processing.validate_layout(layout)
+    }
+}
 
-        Ok(())
+/// Build the shared scientific plan from settings and already-prepared resources.
+///
+/// Source/report prerequisites are validated before resource preparation. Layout is
+/// checked here again because it may only become known after resolving an input.
+/// Prepared selection must match these settings, including defaults for omissions.
+/// Sorting contributes only memory and scratch resources; settings choose deduplication
+/// and the resolved layout chooses whether the sorter accepts pairs.
+pub(crate) fn build_plan(
+    settings: &ProcessingSettings,
+    layout: RunLayout,
+    selection: Option<&MinimizerFilter>,
+    sorting: Option<&SortConfig>,
+) -> Result<ExecutablePlan> {
+    settings.validate_layout(layout)?;
+
+    let selection_matches = match selection {
+        Some(selection) => {
+            !settings.passthrough
+                && selection.matches_settings(
+                    settings.enrich_min_hits,
+                    settings.deplete_min_hits,
+                    settings.selection_policy,
+                )
+        }
+        None => {
+            settings.enrich_min_hits.is_none()
+                && settings.deplete_min_hits.is_none()
+                && settings.selection_policy.is_none()
+        }
+    };
+
+    if !selection_matches {
+        return Err(InternalError::PlanInvariant {
+            detail: "prepared selection does not match processing settings".to_owned(),
+        }
+        .into());
     }
 
-    fn build(&self, layout: RunLayout) -> Result<ExecutablePlan> {
-        self.validate_layout(layout)?;
-
-        let plan = Plan::new();
-        let plan = if self.passthrough {
-            plan
-        } else {
-            let plan = match &self.selection {
-                Some(selection) => plan.step(selection.clone()),
-                None => plan,
-            };
-
-            let plan = if self.merge_pairs && layout == RunLayout::Paired {
-                plan.merge_pairs(crate::pair_merge::MergePairsConfig {
-                    min_overlap: self.merge_min_overlap,
-                    max_mismatch_rate: self.merge_max_mismatch_rate,
-                    min_correction_delta_q: self.merge_min_correction_delta_q,
-                })
-            } else {
-                plan
-            };
-            let plan = plan.max_ns(self.max_ns);
-            let plan = match self.adapter_preset.catalog() {
-                Some(catalog) => plan.trim_adapters(catalog),
-                None => plan,
-            };
-
-            let plan = plan
-                .quality_trim(self.trim_min_q)
-                .min_length(self.min_length)
-                .min_mean_q(self.min_mean_q)
-                .min_entropy(self.min_entropy);
-
-            match self.bin_qualities {
-                Some(count) => plan.quality_bin(count),
-                None => plan,
-            }
+    let plan = Plan::new();
+    let plan = if settings.passthrough {
+        plan
+    } else {
+        let plan = match selection {
+            Some(selection) => plan.step(selection.clone()),
+            None => plan,
         };
-        let plan = if let Some(sorting) = &self.sorting {
-            plan.read_set_transform(SortConfig {
-                paired: layout == RunLayout::Paired,
-                memory_budget: sorting.memory_budget,
-                temp_dir: sorting.temp_dir.clone(),
-                dedup: sorting.dedup,
+
+        let plan = if settings.merge_pairs && layout == RunLayout::Paired {
+            plan.merge_pairs(crate::pair_merge::MergePairsConfig {
+                min_overlap: settings.merge_min_overlap,
+                max_mismatch_rate: settings.merge_max_mismatch_rate,
+                min_correction_delta_q: settings.merge_min_correction_delta_q,
             })
         } else {
             plan
         };
 
-        plan.orphan_policy(OrphanPolicy::DropPair).build()
-    }
+        let plan = plan.max_ns(settings.max_ns);
+        let plan = match settings.adapter_preset.catalog() {
+            Some(catalog) => plan.trim_adapters(catalog),
+            None => plan,
+        };
+
+        let plan = plan
+            .quality_trim(settings.trim_min_q)
+            .min_length(settings.min_length)
+            .min_mean_q(settings.min_mean_q)
+            .min_entropy(settings.min_entropy);
+
+        match settings.bin_qualities {
+            Some(count) => plan.quality_bin(count),
+            None => plan,
+        }
+    };
+
+    let plan = if settings.sort || settings.dedup {
+        let sorting = sorting.ok_or_else(|| InternalError::PlanInvariant {
+            detail: "sorting requested without prepared resources".to_owned(),
+        })?;
+
+        plan.read_set_transform(SortConfig {
+            paired: layout == RunLayout::Paired,
+            memory_budget: sorting.memory_budget,
+            temp_dir: sorting.temp_dir.clone(),
+            dedup: settings.dedup,
+        })
+    } else {
+        plan
+    };
+
+    plan.orphan_policy(OrphanPolicy::DropPair).build()
 }
 
 /// Run the CLI-selected ingress path to completion.
@@ -484,21 +511,27 @@ impl RunContext<SingleEnd> {
             mut output,
             _layout,
         } = self;
-        let mut plan = config.build(RunLayout::Single)?;
+
+        let mut plan = build_plan(
+            &config.processing,
+            RunLayout::Single,
+            config.selection.as_ref(),
+            config.sorting.as_ref(),
+        )?;
         let mut observer = run_observer(config, source.input_label())?;
         // build out the mutable state needed to run the application loop
         let mut parser = parse_fastx_reader(reader).map_err(|source_error| {
             error::constructors::single_parser_error(
                 source.input_origin(),
                 source.input_label(),
-                &config.admission_policy,
+                &config.processing.on_invalid_input,
                 &observer,
                 source_error,
             )
         })?;
         let mut progress = ProgressReporter::new(ui.progress_mode, config.progress_every);
         let started_at = Instant::now();
-        let admission = RecordAdmission::new(&source, config.admission_policy);
+        let admission = RecordAdmission::new(&source, config.processing.on_invalid_input);
 
         while let Some(next_record) = parser.next() {
             let parsed_record = match next_record {
@@ -513,15 +546,17 @@ impl RunContext<SingleEnd> {
                 Err(error) => {
                     return single_parser_failure(
                         &source,
-                        config.admission_policy,
+                        config.processing.on_invalid_input,
                         &mut observer,
                         error,
                     );
                 }
             };
+
             let Some(record) = admission.single(&parsed_record, &mut observer)? else {
                 continue;
             };
+
             plan.execute(ActiveUnit::Single(record), &mut observer, &mut output)?;
 
             progress.maybe_report(&observer);
@@ -542,9 +577,11 @@ impl RunContext<SingleEnd> {
         if ui.show_summary {
             report::print_summary(&summary);
         }
+
         if let Some(path) = &config.summary {
             report::write_summary_json(path, &summary)?;
         }
+
         Ok(())
     }
 }
@@ -620,11 +657,17 @@ impl RunContext<PairedEnd> {
             mut output,
             _layout,
         } = self;
-        let mut plan = config.build(RunLayout::Paired)?;
+        let mut plan = build_plan(
+            &config.processing,
+            RunLayout::Paired,
+            config.selection.as_ref(),
+            config.sorting.as_ref(),
+        )?;
         let mut observer = run_observer(config, source.input_label())?;
         let mut progress = ProgressReporter::new(ui.progress_mode, config.progress_every);
         let started_at = Instant::now();
-        let admission = RecordAdmission::<PairedEnd>::new(&source, config.admission_policy);
+        let admission =
+            RecordAdmission::<PairedEnd>::new(&source, config.processing.on_invalid_input);
 
         match readers {
             PairedReaders::Split { left, right } => {
@@ -632,7 +675,7 @@ impl RunContext<PairedEnd> {
                     error::constructors::left_parser_error(
                         source.left_input_origin(),
                         source.input_label(),
-                        &config.admission_policy,
+                        &config.processing.on_invalid_input,
                         &observer,
                         source_error,
                     )
@@ -641,7 +684,7 @@ impl RunContext<PairedEnd> {
                     error::constructors::right_parser_error(
                         source.right_input_origin(),
                         source.input_label(),
-                        &config.admission_policy,
+                        &config.processing.on_invalid_input,
                         &observer,
                         source_error,
                     )
@@ -664,13 +707,15 @@ impl RunContext<PairedEnd> {
                                         if parser_failure_has_record_slot(&right_failure) {
                                             observer.invalid_pairs += 1;
                                         }
+
                                         return right_parser_failure(
                                             &source,
-                                            config.admission_policy,
+                                            config.processing.on_invalid_input,
                                             &mut observer,
                                             right_failure,
                                         );
                                     }
+
                                     return Err(
                                         error::constructors::left_unsupported_format_error(
                                             source.left_input_origin(),
@@ -686,12 +731,13 @@ impl RunContext<PairedEnd> {
                                 Err(error) => {
                                     return left_parser_failure(
                                         &source,
-                                        config.admission_policy,
+                                        config.processing.on_invalid_input,
                                         &mut observer,
                                         error,
                                     );
                                 }
                             };
+
                             let parsed_r2 = match record_r2 {
                                 Ok(record) if record.format() == Format::Fastq => {
                                     observer.record_seen(record.raw_seq().len());
@@ -703,16 +749,17 @@ impl RunContext<PairedEnd> {
                                         observer.terminal_paired_parser_failure(
                                             MateSide::Left,
                                             &left_failure,
-                                            config.admission_policy,
+                                            config.processing.on_invalid_input,
                                         )?;
                                         return Err(error::constructors::left_parser_error(
                                             source.left_input_origin(),
                                             source.input_label(),
-                                            &config.admission_policy,
+                                            &config.processing.on_invalid_input,
                                             &observer,
                                             left_failure,
                                         ));
                                     }
+
                                     return Err(
                                         error::constructors::right_unsupported_format_error(
                                             source.right_input_origin(),
@@ -731,19 +778,22 @@ impl RunContext<PairedEnd> {
                                     if parsed_r1.is_err() || right_has_record_slot {
                                         observer.invalid_pairs += 1;
                                     }
+
                                     if right_has_record_slot {
                                         observer.record_unparsed_seen();
                                     }
+
                                     if let Err(left_failure) = &parsed_r1 {
                                         observer.terminal_paired_parser_failure(
                                             MateSide::Left,
                                             left_failure,
-                                            config.admission_policy,
+                                            config.processing.on_invalid_input,
                                         )?;
                                     }
+
                                     return finish_right_parser_failure(
                                         &source,
-                                        config.admission_policy,
+                                        config.processing.on_invalid_input,
                                         &mut observer,
                                         error,
                                     );
@@ -753,36 +803,39 @@ impl RunContext<PairedEnd> {
                             if parsed_r1.is_err() || parsed_r2.is_err() {
                                 observer.invalid_pairs += 1;
                             }
+
                             let parsed_r1 = match parsed_r1 {
                                 Ok(record) => record,
                                 Err(left_failure) => {
                                     observer.terminal_paired_parser_failure(
                                         MateSide::Left,
                                         &left_failure,
-                                        config.admission_policy,
+                                        config.processing.on_invalid_input,
                                     )?;
                                     if let Err(right_failure) = &parsed_r2 {
                                         observer.terminal_paired_parser_failure(
                                             MateSide::Right,
                                             right_failure,
-                                            config.admission_policy,
+                                            config.processing.on_invalid_input,
                                         )?;
                                     }
+
                                     return Err(error::constructors::left_parser_error(
                                         source.left_input_origin(),
                                         source.input_label(),
-                                        &config.admission_policy,
+                                        &config.processing.on_invalid_input,
                                         &observer,
                                         left_failure,
                                     ));
                                 }
                             };
+
                             let parsed_r2 = match parsed_r2 {
                                 Ok(record) => record,
                                 Err(right_failure) => {
                                     return finish_right_parser_failure(
                                         &source,
-                                        config.admission_policy,
+                                        config.processing.on_invalid_input,
                                         &mut observer,
                                         right_failure,
                                     );
@@ -816,12 +869,13 @@ impl RunContext<PairedEnd> {
                                 Err(error) => {
                                     return left_parser_failure(
                                         &source,
-                                        config.admission_policy,
+                                        config.processing.on_invalid_input,
                                         &mut observer,
                                         error,
                                     );
                                 }
                             };
+
                             admission.missing_right(&parsed, &mut observer)?;
                         }
                         (None, Some(record_r2)) => {
@@ -839,12 +893,13 @@ impl RunContext<PairedEnd> {
                                 Err(error) => {
                                     return right_parser_failure(
                                         &source,
-                                        config.admission_policy,
+                                        config.processing.on_invalid_input,
                                         &mut observer,
                                         error,
                                     );
                                 }
                             };
+
                             admission.missing_left(&parsed, &mut observer)?;
                         }
                     }
@@ -855,7 +910,7 @@ impl RunContext<PairedEnd> {
                     error::constructors::left_parser_error(
                         source.left_input_origin(),
                         source.input_label(),
-                        &config.admission_policy,
+                        &config.processing.on_invalid_input,
                         &observer,
                         source_error,
                     )
@@ -881,14 +936,16 @@ impl RunContext<PairedEnd> {
                             if parser_failure_has_record_slot(&error) {
                                 observer.invalid_pairs += 1;
                             }
+
                             return left_parser_failure(
                                 &source,
-                                config.admission_policy,
+                                config.processing.on_invalid_input,
                                 &mut observer,
                                 error,
                             );
                         }
                     };
+
                     let left = admission.buffered_left_record(
                         &parsed_left,
                         &observer,
@@ -901,6 +958,7 @@ impl RunContext<PairedEnd> {
                         admission.missing_right_record(left, &mut observer)?;
                         break;
                     };
+
                     observer.pairs_seen += 1;
                     let parsed_right = match right_record {
                         Ok(record) if record.format() == Format::Fastq => {
@@ -918,14 +976,16 @@ impl RunContext<PairedEnd> {
                             if parser_failure_has_record_slot(&error) {
                                 observer.invalid_pairs += 1;
                             }
+
                             return right_parser_failure(
                                 &source,
-                                config.admission_policy,
+                                config.processing.on_invalid_input,
                                 &mut observer,
                                 error,
                             );
                         }
                     };
+
                     let right = admission.right_record(&parsed_right, &observer)?;
 
                     let Some(pair) = admission.admit_pair(left, right, &mut observer)? else {
@@ -953,9 +1013,11 @@ impl RunContext<PairedEnd> {
         if ui.show_summary {
             report::print_summary(&summary);
         }
+
         if let Some(path) = &config.summary {
             report::write_summary_json(path, &summary)?;
         }
+
         Ok(())
     }
 }
@@ -1428,6 +1490,7 @@ mod tests {
         process::ExitCode,
     };
 
+    use clap::Parser;
     use color_eyre::{Result, eyre::bail};
     use needletail::{
         errors::{ErrorPosition, ParseError, ParseErrorKind},
@@ -1437,26 +1500,32 @@ mod tests {
     use tempfile::tempdir;
 
     use crate::{
-        adapter::AdapterPreset,
-        cli::{AdmissionPolicy, Cli},
+        cli::Cli,
+        config::{AdmissionPolicy, ProcessingContext, ProcessingSettings},
         ena::Accession,
         error::{
             EnaContentProblem, IndeterminateInputError, IoError, MalformedInputError, RunError,
         },
-        filter::MinLengthFilter,
+        filter::{
+            MinLengthFilter,
+            minimizer::{MinimizerFilter, SelectionPolicy},
+        },
         observer::{InvalidInputEvent, InvalidInputReport, RunObserver},
         output::{
             InterleavedOutput, OutputArgs, OutputEncoding, OutputFormat, PairedRecordOutput,
             SingleOutput, SingleRecordOutput, StreamSink,
         },
-        plan::{ActiveUnit, BuildPlan, Execute, ExecutionOutcome, Plan, ReadSetStats},
+        plan::{
+            ActiveUnit, BuildPlan, ExecutablePlan, Execute, ExecutionOutcome, Plan, ReadSetStats,
+        },
         record::{MateSide, RecordPair, RecordView},
+        report::RunLayout,
         sort::SortConfig,
     };
 
     use super::{
         InputOrigin, PairedEnd, PairedEndContext, PairedSource, RecordAdmission, RunConfig,
-        SingleEnd, SingleEndContext, SingleSource, single_parser_failure,
+        SingleEnd, SingleEndContext, SingleSource, build_plan, single_parser_failure,
     };
 
     fn single_output_for_vec(format: OutputFormat) -> SingleOutput<StreamSink<Vec<u8>>> {
@@ -1475,30 +1544,15 @@ mod tests {
             save_deplete_index: None,
             enrich_index: None,
             deplete_index: None,
-            enrich_min_hits: None,
-            deplete_min_hits: None,
-            selection_policy: None,
             ena: None,
             input: None,
             paired: false,
             in1: None,
             in2: None,
-            min_length: 50,
-            max_ns: 4,
-            min_mean_q: 20.0,
-            trim_min_q: 20,
-            bin_qualities: None,
-            adapter_preset: AdapterPreset::None,
-            merge_pairs: false,
-            passthrough: false,
+            processing: ProcessingSettings::default(),
             sorting: crate::cli::SortArgs::default(),
-            merge_min_overlap: 10,
-            merge_max_mismatch_rate: 0.2,
-            merge_min_correction_delta_q: 0,
-            min_entropy: 0.0,
             output_format: OutputFormat::Fastq,
             output_encoding: None,
-            on_invalid_input: AdmissionPolicy::Error,
             out: None,
             out1: None,
             out2: None,
@@ -1508,6 +1562,301 @@ mod tests {
             verbose: 0,
             quiet: 0,
         }
+    }
+
+    fn execute_configured_plan(
+        mut plan: ExecutablePlan,
+        units: &[ActiveUnit<'_>],
+    ) -> Result<(Vec<u8>, Vec<ReadSetStats>, u64)> {
+        let mut observer = RunObserver::new("configuration parity".to_owned());
+        let mut output = Vec::new();
+
+        let mut sink = |outcome: &ExecutionOutcome<'_>, observer: &mut RunObserver| {
+            for record in outcome.emitted() {
+                output.push(b'@');
+                output.extend_from_slice(record.header());
+                output.push(b'\n');
+                output.extend_from_slice(record.sequence());
+                output.extend_from_slice(b"\n+\n");
+                output.extend_from_slice(record.quality());
+                output.push(b'\n');
+                observer.record_emitted(record.sequence().len());
+            }
+
+            Ok(())
+        };
+
+        for &unit in units {
+            plan.execute(unit, &mut observer, &mut sink)?;
+        }
+
+        let counts = plan.finish(&mut observer, &mut sink)?;
+
+        Ok((output, counts, observer.reads_rejected))
+    }
+
+    #[test]
+    fn scientific_sorting_settings_require_resources() -> Result<()> {
+        let settings: ProcessingSettings = serde_json::from_str(r#"{"dedup":true}"#)?;
+        assert!(build_plan(&settings, RunLayout::Single, None, None).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_selection_must_match_independent_json_settings() -> Result<()> {
+        let index = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/deacon-0.19.1/exact-k7-w3.idx");
+        let selection =
+            MinimizerFilter::load(Some(&index), 1, None, 2, SelectionPolicy::DepletionVeto)?;
+
+        for json in [
+            "{}",
+            r#"{"enrich_min_hits":2}"#,
+            r#"{"deplete_min_hits":1}"#,
+            r#"{"enrich_min_hits":1,"selection_policy":"enrichment-rescue"}"#,
+            r#"{"enrich_min_hits":1,"passthrough":true}"#,
+        ] {
+            let settings: ProcessingSettings = serde_json::from_str(json)?;
+            assert!(
+                build_plan(&settings, RunLayout::Single, selection.as_ref(), None).is_err(),
+                "{json}"
+            );
+        }
+
+        let settings: ProcessingSettings =
+            serde_json::from_str(r#"{"enrich_min_hits":1,"min_length":0}"#)?;
+        assert!(build_plan(&settings, RunLayout::Single, None, None).is_err());
+
+        let plan = build_plan(&settings, RunLayout::Single, selection.as_ref(), None)?;
+        let units = [
+            ActiveUnit::Single(RecordView::new(b"hit", b"AAAAAAAAA", b"IIIIIIIII")),
+            ActiveUnit::Single(RecordView::new(b"miss", b"CCCCCCCCC", b"IIIIIIIII")),
+        ];
+        let actual = execute_configured_plan(plan, &units)?;
+
+        assert_eq!(actual.0, b"@hit\nAAAAAAAAA\n+\nIIIIIIIII\n");
+        assert_eq!(actual.2, 1);
+
+        let defaults = MinimizerFilter::builder()
+            .enrich_index(index.as_path())
+            .build(&[])?;
+        assert!(
+            build_plan(
+                &ProcessingSettings::default(),
+                RunLayout::Single,
+                defaults.as_ref(),
+                None
+            )
+            .is_ok()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_selection_must_match_two_index_policy() -> Result<()> {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/deacon-0.19.1");
+        let selection = MinimizerFilter::load(
+            Some(&fixtures.join("exact-k7-w3.idx")),
+            2,
+            Some(&fixtures.join("exact-k33-w3.idx")),
+            2,
+            SelectionPolicy::EnrichmentRescue,
+        )?;
+
+        for json in ["{}", r#"{"selection_policy":"depletion-veto"}"#] {
+            let settings: ProcessingSettings = serde_json::from_str(json)?;
+            assert!(
+                build_plan(&settings, RunLayout::Single, selection.as_ref(), None).is_err(),
+                "{json}"
+            );
+        }
+
+        let settings: ProcessingSettings =
+            serde_json::from_str(r#"{"selection_policy":"enrichment-rescue"}"#)?;
+        assert!(build_plan(&settings, RunLayout::Single, selection.as_ref(), None).is_ok());
+
+        Ok(())
+    }
+
+    #[test]
+    fn cli_and_json_build_equivalent_single_read_plans() -> Result<()> {
+        let units = [
+            ActiveUnit::Single(RecordView::new(b"trimmed", b"ACGT", b"II!!")),
+            ActiveUnit::Single(RecordView::new(b"good", b"TGCA", b"IIII")),
+            ActiveUnit::Single(RecordView::new(b"good", b"TGCA", b"IIII")),
+        ];
+        let cases: &[(&[&str], &str, &[u8])] = &[
+            (&[], "{}", b""),
+            (
+                &["--passthrough"],
+                r#"{"passthrough":true}"#,
+                b"@trimmed\nACGT\n+\nII!!\n@good\nTGCA\n+\nIIII\n@good\nTGCA\n+\nIIII\n",
+            ),
+            (
+                &["--min-length", "3"],
+                r#"{"min_length":3}"#,
+                b"@good\nTGCA\n+\nIIII\n@good\nTGCA\n+\nIIII\n",
+            ),
+            (
+                &["--min-length", "3", "--bin-qualities"],
+                r#"{"min_length":3,"bin_qualities":5}"#,
+                b"@good\nTGCA\n+\nEEEE\n@good\nTGCA\n+\nEEEE\n",
+            ),
+            (
+                &["--min-length", "3", "--sort"],
+                r#"{"min_length":3,"sort":true}"#,
+                b"@good\nTGCA\n+\nIIII\n@good\nTGCA\n+\nIIII\n",
+            ),
+            (
+                &["--min-length", "3", "--dedup"],
+                r#"{"min_length":3,"dedup":true}"#,
+                b"@good\nTGCA\n+\nIIII\n",
+            ),
+        ];
+        let resources = SortConfig {
+            paired: false,
+            memory_budget: 1_048_576,
+            temp_dir: None,
+            dedup: false,
+        };
+
+        for &(flags, json, expected) in cases {
+            let cli = Cli::try_parse_from(
+                ["nuclease", "--in", "unused.fastq"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )?;
+            let config = RunConfig::try_from(&cli)?;
+            let settings: ProcessingSettings = serde_json::from_str(json)?;
+            settings.validate(ProcessingContext::default())?;
+
+            let cli_plan = build_plan(
+                &config.processing,
+                RunLayout::Single,
+                config.selection.as_ref(),
+                config.sorting.as_ref(),
+            )?;
+            let json_plan = build_plan(&settings, RunLayout::Single, None, Some(&resources))?;
+            let actual = execute_configured_plan(json_plan, &units)?;
+
+            assert_eq!(actual, execute_configured_plan(cli_plan, &units)?, "{json}");
+            assert_eq!(actual.0, expected, "{json}");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn cli_and_json_build_equivalent_pair_merge_and_dedup_plans() -> Result<()> {
+        let cli = Cli::try_parse_from([
+            "nuclease",
+            "--in",
+            "unused.fastq",
+            "--paired",
+            "--merge-pairs",
+            "--merge-min-overlap",
+            "4",
+            "--min-length",
+            "1",
+            "--dedup",
+        ])?;
+        let config = RunConfig::try_from(&cli)?;
+        let settings: ProcessingSettings = serde_json::from_str(
+            r#"{"merge_pairs":true,"merge_min_overlap":4,"min_length":1,"dedup":true}"#,
+        )?;
+        settings.validate(ProcessingContext::default())?;
+
+        let pair = ActiveUnit::Pair(RecordPair::from_preserved_mates(
+            RecordView::new(
+                b"pair/1",
+                b"ACGTTGCAGTACGATCGTACGGAATTCGCCGATGACTGACCTAGGTCAGTACGATC",
+                b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+            ),
+            RecordView::new(
+                b"pair/2",
+                b"GATCGTACTGACCTAGGTCAGTCATCGGCGAATTCCGTACGATCGTACTGCAACGT",
+                b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+            ),
+        ));
+
+        let cli_plan = build_plan(
+            &config.processing,
+            RunLayout::Paired,
+            config.selection.as_ref(),
+            config.sorting.as_ref(),
+        )?;
+        let json_plan = build_plan(&settings, RunLayout::Paired, None, config.sorting.as_ref())?;
+        let actual = execute_configured_plan(json_plan, &[pair, pair])?;
+
+        assert_eq!(actual, execute_configured_plan(cli_plan, &[pair, pair])?);
+        assert_eq!(
+            actual.1,
+            [ReadSetStats {
+                ingested: 2,
+                ingested_reads: 2,
+                emitted: 1,
+                emitted_reads: 1,
+            }]
+        );
+
+        let mut parser = parse_fastx_reader(Cursor::new(actual.0))?;
+        assert_eq!(
+            parser.next().expect("merged record")?.raw_seq(),
+            b"ACGTTGCAGTACGATCGTACGGAATTCGCCGATGACTGACCTAGGTCAGTACGATC"
+        );
+        assert!(parser.next().is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn cli_and_json_share_prepared_selection_resources() -> Result<()> {
+        let index = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/deacon-0.19.1/exact-k7-w3.idx");
+        let cli = Cli::try_parse_from([
+            "nuclease",
+            "--in",
+            "unused.fastq",
+            "--enrich-index",
+            index.to_str().expect("fixture path is UTF-8"),
+            "--enrich-min-hits",
+            "1",
+            "--min-length",
+            "0",
+        ])?;
+        let config = RunConfig::try_from(&cli)?;
+        let settings: ProcessingSettings =
+            serde_json::from_str(r#"{"enrich_min_hits":1,"min_length":0}"#)?;
+        settings.validate(ProcessingContext {
+            enrichment: true,
+            ..ProcessingContext::default()
+        })?;
+
+        let units = [
+            ActiveUnit::Single(RecordView::new(b"hit", b"AAAAAAAAA", b"IIIIIIIII")),
+            ActiveUnit::Single(RecordView::new(b"miss", b"CCCCCCCCC", b"IIIIIIIII")),
+        ];
+        let cli_plan = build_plan(
+            &config.processing,
+            RunLayout::Single,
+            config.selection.as_ref(),
+            None,
+        )?;
+        let json_plan = build_plan(
+            &settings,
+            RunLayout::Single,
+            config.selection.as_ref(),
+            None,
+        )?;
+        let actual = execute_configured_plan(json_plan, &units)?;
+
+        assert_eq!(actual, execute_configured_plan(cli_plan, &units)?);
+        assert_eq!(actual.0, b"@hit\nAAAAAAAAA\n+\nIIIIIIIII\n");
+        assert_eq!(actual.2, 1);
+
+        Ok(())
     }
 
     #[test]
@@ -2214,7 +2563,7 @@ mod tests {
     #[test]
     fn mixed_duplicate_completion_uses_actual_read_counts() -> Result<()> {
         let mut cli = test_cli();
-        cli.sorting.dedup = true;
+        cli.processing.dedup = true;
         let config = RunConfig::try_from(&cli)?;
         let mut observer = RunObserver::new("mixed".to_owned());
         config.record_sort_completion(
@@ -2236,7 +2585,7 @@ mod tests {
     #[test]
     fn dedup_boundary_counts_exclude_downstream_single_read_rejections() -> Result<()> {
         let mut cli = test_cli();
-        cli.sorting.dedup = true;
+        cli.processing.dedup = true;
         let config = RunConfig::try_from(&cli)?;
         let mut plan = Plan::new()
             .min_length(1)
@@ -2300,7 +2649,7 @@ mod tests {
         )
         .resolve_paired()?;
         let mut cli = test_cli();
-        cli.sorting.dedup = true;
+        cli.processing.dedup = true;
         let config = RunConfig::try_from(&cli)?;
         let mut plan = Plan::new()
             .min_length(1)
@@ -2389,8 +2738,8 @@ mod tests {
             writeln!(prefix, "@read-{index}\n{sequence}\n+\n{quality}")?;
         }
         let mut cli = test_cli();
-        cli.passthrough = true;
-        cli.sorting.sort = true;
+        cli.processing.passthrough = true;
+        cli.processing.sort = true;
         cli.sorting.sort_memory_mib = Some(1);
         cli.sorting.sort_temp_dir = Some(spill_dir.clone());
         cli.summary = Some(summary_path.clone());

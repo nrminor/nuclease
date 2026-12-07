@@ -12,6 +12,7 @@ use std::{
 
 mod adapter;
 mod cli;
+mod config;
 mod ena;
 mod error;
 mod filter;

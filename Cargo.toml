@@ -16,9 +16,14 @@ categories = ["command-line-utilities", "science"]
 [[bin]]
 name = "nuclease"
 path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+cli = ["dep:clap"]
 
 [dependencies]
-clap = { version = "4.5.51", features = ["derive"] }
+clap = { version = "4.5.51", features = ["derive"], optional = true }
 deacon = { version = "=0.19.1", default-features = false }
 color-eyre = "0.6.5"
 bumpalo = "3.17.0"
