@@ -81,9 +81,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        # Keep this version aligned with rust-toolchain.toml and mise.toml.
-        uses: dtolnay/rust-toolchain@1.100.1
+        uses: dtolnay/rust-toolchain@stable
         with:
+          # Keep this version aligned with rust-toolchain.toml and mise.toml.
+          toolchain: "1.100.1"
           targets: ${{ matrix.target }}
 
       - name: Add target
