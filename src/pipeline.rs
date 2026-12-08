@@ -1,71 +1,76 @@
 //! Top-level ingress, parsing, and output orchestration.
 
-use needletail::{
-    errors::{ParseError, ParseErrorKind},
-    parse_fastx_reader,
-    parser::{Format, SequenceRecord},
-};
+use needletail::{errors::ParseError, parse_fastx_reader, parser::FastxReader};
 
-use std::{fs::File, marker::PhantomData, path::PathBuf, time::Instant};
+#[cfg(feature = "server")]
+use needletail::parser::FastqReader;
+
+use std::{fs::File, path::PathBuf, time::Instant};
+
+#[cfg(feature = "server")]
+use std::mem::DropGuard;
 
 use crate::{
-    adapter::{AdapterPreset, TrimAdaptersTransform},
-    cli::{AdmissionPolicy, Cli, Ingress, UiPolicy},
+    adapter::TrimAdaptersTransform,
+    cli::{Cli, Ingress, UiPolicy},
+    config::{ProcessingContext, ProcessingSettings},
+    control::RunControl,
     ena::{Accession, EnaClient, EnaInput},
     error::{
-        self, InputOrigin, InternalError, PairConstructionError, PairedInputLayout, Result,
-        UnavailableInputError, UsageError,
+        InputOrigin, InternalError, PairedInputLayout, Result, UnavailableInputError, UsageError,
     },
     filter::{
         MaxNsFilter, MinEntropyFilter, MinLengthFilter, MinMeanQualityFilter,
         minimizer::MinimizerFilter,
     },
-    observer::{InvalidInputEvent, InvalidInputReport, RunObserver},
+    observer::{InvalidInputReport, RunObserver},
     output::{OutputArgs, PairedOutputHandle, SingleOutputHandle},
     pair_merge::MergePairsTransform,
-    plan::{ActiveUnit, BuildPlan, ExecutablePlan, Execute, OrphanPolicy, Plan, ReadSetStats},
+    plan::{
+        ActiveUnit, BuildPlan, ExecutablePlan, Execute, OrphanPolicy, Plan, ReadSetStats,
+        UnitOutput,
+    },
     progress::ProgressReporter,
-    quality::{QualityBinCount, QualityBinTransform, QualityTrimTransform},
-    record::{InputSource, LeftMate, MateRecord, MateSide, RecordPair, RecordView, RightMate},
+    quality::{QualityBinTransform, QualityTrimTransform},
+    record::InputSource,
     report::{self, RunContext as RunSummaryContext, RunLayout},
     sort::SortConfig,
 };
 
-struct SingleEnd;
-
-struct PairedEnd;
-
-trait RecordLayout {
-    type Source;
-    type Readers;
-    type Output;
-}
-
-impl RecordLayout for SingleEnd {
-    type Source = SingleSource;
-    type Readers = Box<dyn std::io::Read + Send>;
-    type Output = SingleOutputHandle;
-}
-
-impl RecordLayout for PairedEnd {
-    type Source = PairedSource;
-    type Readers = PairedReaders;
-    type Output = PairedOutputHandle;
-}
-
 enum SingleSource {
-    Ena { accession: Accession },
-    Local { input: PathBuf },
+    #[cfg(feature = "server")]
+    Uploaded,
+
+    Ena {
+        accession: Accession,
+    },
+
+    Local {
+        input: PathBuf,
+    },
 }
 
 enum PairedSource {
-    Ena { accession: Accession },
-    LocalInterleaved { input: PathBuf },
-    LocalSplit { input1: PathBuf, input2: PathBuf },
+    #[cfg(feature = "server")]
+    Uploaded,
+
+    Ena {
+        accession: Accession,
+    },
+
+    LocalInterleaved {
+        input: PathBuf,
+    },
+
+    LocalSplit {
+        input1: PathBuf,
+        input2: PathBuf,
+    },
 }
 
 enum PairedReaders {
     Interleaved(Box<dyn std::io::Read + Send>),
+
     Split {
         left: Box<dyn std::io::Read + Send>,
         right: Box<dyn std::io::Read + Send>,
@@ -75,6 +80,8 @@ enum PairedReaders {
 impl SingleSource {
     fn input_label(&self) -> String {
         match self {
+            #[cfg(feature = "server")]
+            Self::Uploaded => "upload".to_owned(),
             Self::Ena { accession } => format!("ena:{accession}"),
             Self::Local { input } => format!("local:{}", input.display()),
         }
@@ -82,6 +89,14 @@ impl SingleSource {
 
     fn summary_context(&self) -> RunSummaryContext {
         match self {
+            #[cfg(feature = "server")]
+            Self::Uploaded => RunSummaryContext {
+                ingress_mode: report::IngressMode::Uploaded,
+                layout: RunLayout::Single,
+                accession: None,
+                input1: None,
+                input2: None,
+            },
             Self::Ena { accession } => RunSummaryContext {
                 ingress_mode: report::IngressMode::Ena,
                 layout: RunLayout::Single,
@@ -101,6 +116,8 @@ impl SingleSource {
 
     fn input_origin(&self) -> InputOrigin<'_> {
         match self {
+            #[cfg(feature = "server")]
+            Self::Uploaded => InputOrigin::Uploaded,
             Self::Ena { accession } => InputOrigin::Ena(accession),
             Self::Local { input } => InputOrigin::Local(input),
         }
@@ -108,6 +125,8 @@ impl SingleSource {
 
     fn input_source(&self) -> InputSource<'_> {
         match self {
+            #[cfg(feature = "server")]
+            Self::Uploaded => InputSource::UploadedSingle,
             Self::Ena { accession } => InputSource::Ena {
                 accession: accession.as_str(),
             },
@@ -119,6 +138,8 @@ impl SingleSource {
 impl PairedSource {
     fn input_label(&self) -> String {
         match self {
+            #[cfg(feature = "server")]
+            Self::Uploaded => "upload".to_owned(),
             Self::Ena { accession } => format!("ena:{accession}"),
             Self::LocalInterleaved { input } => format!("local-interleaved:{}", input.display()),
             Self::LocalSplit { input1, input2 } => {
@@ -129,6 +150,14 @@ impl PairedSource {
 
     fn summary_context(&self) -> RunSummaryContext {
         match self {
+            #[cfg(feature = "server")]
+            Self::Uploaded => RunSummaryContext {
+                ingress_mode: report::IngressMode::Uploaded,
+                layout: RunLayout::Paired,
+                accession: None,
+                input1: None,
+                input2: None,
+            },
             Self::Ena { accession } => RunSummaryContext {
                 ingress_mode: report::IngressMode::Ena,
                 layout: RunLayout::Paired,
@@ -155,6 +184,8 @@ impl PairedSource {
 
     fn left_input_origin(&self) -> InputOrigin<'_> {
         match self {
+            #[cfg(feature = "server")]
+            Self::Uploaded => InputOrigin::Uploaded,
             Self::Ena { accession } => InputOrigin::Ena(accession),
             Self::LocalInterleaved { input } => InputOrigin::Local(input),
             Self::LocalSplit { input1, .. } => InputOrigin::Local(input1),
@@ -163,6 +194,8 @@ impl PairedSource {
 
     fn right_input_origin(&self) -> InputOrigin<'_> {
         match self {
+            #[cfg(feature = "server")]
+            Self::Uploaded => InputOrigin::Uploaded,
             Self::Ena { accession } => InputOrigin::Ena(accession),
             Self::LocalInterleaved { input } => InputOrigin::Local(input),
             Self::LocalSplit { input2, .. } => InputOrigin::Local(input2),
@@ -171,6 +204,8 @@ impl PairedSource {
 
     const fn input_layout(&self) -> PairedInputLayout {
         match self {
+            #[cfg(feature = "server")]
+            Self::Uploaded => PairedInputLayout::Interleaved,
             Self::LocalInterleaved { .. } => PairedInputLayout::Interleaved,
             Self::Ena { .. } | Self::LocalSplit { .. } => PairedInputLayout::Split,
         }
@@ -178,6 +213,8 @@ impl PairedSource {
 
     fn input_source(&self) -> InputSource<'_> {
         match self {
+            #[cfg(feature = "server")]
+            Self::Uploaded => InputSource::UploadedInterleavedPaired,
             Self::Ena { accession } => InputSource::Ena {
                 accession: accession.as_str(),
             },
@@ -187,32 +224,22 @@ impl PairedSource {
     }
 }
 
-struct RunContext<L: RecordLayout> {
-    source: L::Source,
-    readers: L::Readers,
-    output: L::Output,
-    _layout: PhantomData<L>,
+struct SingleEndContext {
+    source: SingleSource,
+    readers: Box<dyn std::io::Read + Send>,
+    output: SingleOutputHandle,
 }
 
-type SingleEndContext = RunContext<SingleEnd>;
-type PairedEndContext = RunContext<PairedEnd>;
+struct PairedEndContext {
+    source: PairedSource,
+    readers: PairedReaders,
+    output: PairedOutputHandle,
+}
 
 struct RunConfig {
+    processing: ProcessingSettings,
     selection: Option<MinimizerFilter>,
-    min_length: usize,
-    max_ns: usize,
-    min_mean_q: f64,
-    min_entropy: f64,
-    trim_min_q: u8,
-    bin_qualities: Option<QualityBinCount>,
-    adapter_preset: AdapterPreset,
-    merge_pairs: bool,
-    passthrough: bool,
     sorting: Option<SortConfig>,
-    merge_min_overlap: usize,
-    merge_max_mismatch_rate: f32,
-    merge_min_correction_delta_q: u8,
-    admission_policy: AdmissionPolicy,
     progress_every: u64,
     summary: Option<PathBuf>,
     invalid_input_report: Option<PathBuf>,
@@ -220,13 +247,21 @@ struct RunConfig {
 
 impl TryFrom<&Cli> for RunConfig {
     type Error = crate::error::RunError;
+
     fn try_from(cli: &Cli) -> Result<Self> {
-        let sorting = cli.sorting.sort || cli.sorting.dedup;
+        cli.processing.validate(ProcessingContext {
+            enrichment: cli.enrich_index.is_some(),
+            depletion: cli.deplete_index.is_some(),
+            invalid_input_report: cli.invalid_input_report.is_some(),
+        })?;
+
+        let sorting = cli.processing.sort || cli.processing.dedup;
         if !sorting
             && (cli.sorting.sort_memory_mib.is_some() || cli.sorting.sort_temp_dir.is_some())
         {
             return Err(UsageError::SortResourcesWithoutOperation.into());
         }
+
         let sort_memory_bytes = cli
             .sorting
             .sort_memory_mib
@@ -234,13 +269,15 @@ impl TryFrom<&Cli> for RunConfig {
             .checked_mul(1024 * 1024)
             .filter(|bytes| *bytes > 0)
             .ok_or(UsageError::SortMemoryBudget)?;
+
         Ok(Self {
+            processing: cli.processing.clone(),
             selection: MinimizerFilter::builder()
                 .enrich_index(cli.enrich_index.as_deref())
-                .enrich_min_hits(cli.enrich_min_hits)
+                .enrich_min_hits(cli.processing.enrich_min_hits)
                 .deplete_index(cli.deplete_index.as_deref())
-                .deplete_min_hits(cli.deplete_min_hits)
-                .policy(cli.selection_policy)
+                .deplete_min_hits(cli.processing.deplete_min_hits)
+                .policy(cli.processing.selection_policy)
                 .construction_parameters(cli.index_kmer_length, cli.index_window_size)
                 .save_enrich_index(
                     cli.save_enrich_index
@@ -259,25 +296,12 @@ impl TryFrom<&Cli> for RunConfig {
                     cli.summary.as_deref(),
                     cli.invalid_input_report.as_deref(),
                 ])?,
-            min_length: cli.min_length,
-            max_ns: cli.max_ns,
-            min_mean_q: cli.min_mean_q,
-            min_entropy: cli.min_entropy,
-            trim_min_q: cli.trim_min_q,
-            bin_qualities: cli.bin_qualities,
-            adapter_preset: cli.adapter_preset,
-            merge_pairs: cli.merge_pairs,
-            passthrough: cli.passthrough,
             sorting: sorting.then(|| SortConfig {
                 paired: false,
                 memory_budget: sort_memory_bytes,
                 temp_dir: cli.sorting.sort_temp_dir.clone(),
-                dedup: cli.sorting.dedup,
+                dedup: cli.processing.dedup,
             }),
-            merge_min_overlap: cli.merge_min_overlap,
-            merge_max_mismatch_rate: cli.merge_max_mismatch_rate,
-            merge_min_correction_delta_q: cli.merge_min_correction_delta_q,
-            admission_policy: cli.on_invalid_input,
             progress_every: cli.progress_every,
             summary: cli.summary.clone(),
             invalid_input_report: cli.invalid_input_report.clone(),
@@ -286,110 +310,164 @@ impl TryFrom<&Cli> for RunConfig {
 }
 
 impl RunConfig {
-    fn record_sort_completion(
-        &self,
-        counts: &[ReadSetStats],
-        paired: bool,
-        observer: &mut RunObserver,
-    ) -> Result<()> {
-        let Some(sorting) = &self.sorting else {
-            if counts.is_empty() {
-                return Ok(());
-            }
-            return Err(InternalError::PlanInvariant {
-                detail: "unexpected read-set statistics in an ordinary CLI plan".to_owned(),
-            }
-            .into());
-        };
-        // This CLI plan installs exactly one combined sorting/optional-dedup stage.
-        // Boundary counts are not a rejection protocol for arbitrary set operations.
-        let [counts] = counts else {
-            return Err(InternalError::PlanInvariant {
-                detail: "sorting plan must complete exactly one read-set stage".to_owned(),
-            }
-            .into());
-        };
-        let removed = counts.ingested.checked_sub(counts.emitted).ok_or_else(|| {
-            InternalError::PlanInvariant {
-                detail: "sorting emitted more units than it received".to_owned(),
-            }
-        })?;
-        let removed_reads = counts
-            .ingested_reads
-            .checked_sub(counts.emitted_reads)
-            .ok_or_else(|| InternalError::PlanInvariant {
-                detail: "sorting emitted more reads than it received".to_owned(),
-            })?;
-        if sorting.dedup {
-            observer.record_duplicates(removed, removed_reads, paired)?;
-        } else if removed != 0 || removed_reads != 0 {
-            return Err(InternalError::PlanInvariant {
-                detail: "sorting without deduplication removed units".to_owned(),
-            }
-            .into());
-        }
-        Ok(())
-    }
-
     fn validate_layout(&self, layout: RunLayout) -> Result<()> {
-        if self.merge_pairs && layout == RunLayout::Single {
-            return Err(UsageError::MergeRequiresPairedInput.into());
-        }
-
-        Ok(())
+        self.processing.validate_layout(layout)
     }
 
-    fn build(&self, layout: RunLayout) -> Result<ExecutablePlan> {
-        self.validate_layout(layout)?;
+    fn run_for<'a>(&'a self, layout: RunLayout, control: &'a RunControl) -> Result<Run<'a>> {
+        let plan = build_plan(
+            &self.processing,
+            layout,
+            self.selection.as_ref(),
+            self.sorting.as_ref(),
+        )?;
 
-        let plan = Plan::new();
-        let plan = if self.passthrough {
-            plan
-        } else {
-            let plan = match &self.selection {
-                Some(selection) => plan.step(selection.clone()),
-                None => plan,
-            };
+        Ok(Run::new(plan, &self.processing, control, layout))
+    }
+}
 
-            let plan = if self.merge_pairs && layout == RunLayout::Paired {
-                plan.merge_pairs(crate::pair_merge::MergePairsConfig {
-                    min_overlap: self.merge_min_overlap,
-                    max_mismatch_rate: self.merge_max_mismatch_rate,
-                    min_correction_delta_q: self.merge_min_correction_delta_q,
-                })
-            } else {
-                plan
-            };
-            let plan = plan.max_ns(self.max_ns);
-            let plan = match self.adapter_preset.catalog() {
-                Some(catalog) => plan.trim_adapters(catalog),
-                None => plan,
-            };
+fn record_sort_completion(
+    set_enabled: bool,
+    dedup: bool,
+    counts: &[ReadSetStats],
+    paired: bool,
+    observer: &mut RunObserver,
+) -> Result<()> {
+    if !set_enabled {
+        if counts.is_empty() {
+            return Ok(());
+        }
 
-            let plan = plan
-                .quality_trim(self.trim_min_q)
-                .min_length(self.min_length)
-                .min_mean_q(self.min_mean_q)
-                .min_entropy(self.min_entropy);
+        return Err(InternalError::PlanInvariant {
+            detail: "unexpected read-set statistics in an ordinary CLI plan".to_owned(),
+        }
+        .into());
+    }
 
-            match self.bin_qualities {
-                Some(count) => plan.quality_bin(count),
-                None => plan,
-            }
+    // This plan installs exactly one combined sorting/optional-dedup stage.
+    // Boundary counts are not a rejection protocol for arbitrary set operations.
+    let [counts] = counts else {
+        return Err(InternalError::PlanInvariant {
+            detail: "sorting plan must complete exactly one read-set stage".to_owned(),
+        }
+        .into());
+    };
+
+    let removed = counts.ingested.checked_sub(counts.emitted).ok_or_else(|| {
+        InternalError::PlanInvariant {
+            detail: "sorting emitted more units than it received".to_owned(),
+        }
+    })?;
+    let removed_reads = counts
+        .ingested_reads
+        .checked_sub(counts.emitted_reads)
+        .ok_or_else(|| InternalError::PlanInvariant {
+            detail: "sorting emitted more reads than it received".to_owned(),
+        })?;
+
+    if dedup {
+        observer.record_duplicates(removed, removed_reads, paired)?;
+    } else if removed != 0 || removed_reads != 0 {
+        return Err(InternalError::PlanInvariant {
+            detail: "sorting without deduplication removed units".to_owned(),
+        }
+        .into());
+    }
+
+    Ok(())
+}
+
+/// Build the shared scientific plan from settings and already-prepared resources.
+///
+/// Source/report prerequisites are validated before resource preparation. Layout is
+/// checked here again because it may only become known after resolving an input.
+/// Prepared selection must match these settings, including defaults for omissions.
+/// Sorting contributes only memory and scratch resources; settings choose deduplication
+/// and the resolved layout chooses whether the sorter accepts pairs.
+pub(crate) fn build_plan(
+    settings: &ProcessingSettings,
+    layout: RunLayout,
+    selection: Option<&MinimizerFilter>,
+    sorting: Option<&SortConfig>,
+) -> Result<ExecutablePlan> {
+    settings.validate_layout(layout)?;
+
+    let selection_matches = match selection {
+        Some(selection) => {
+            !settings.passthrough
+                && selection.matches_settings(
+                    settings.enrich_min_hits,
+                    settings.deplete_min_hits,
+                    settings.selection_policy,
+                )
+        }
+        None => {
+            settings.enrich_min_hits.is_none()
+                && settings.deplete_min_hits.is_none()
+                && settings.selection_policy.is_none()
+        }
+    };
+
+    if !selection_matches {
+        return Err(InternalError::PlanInvariant {
+            detail: "prepared selection does not match processing settings".to_owned(),
+        }
+        .into());
+    }
+
+    let plan = Plan::new();
+    let plan = if settings.passthrough {
+        plan
+    } else {
+        let plan = match selection {
+            Some(selection) => plan.step(selection.clone()),
+            None => plan,
         };
-        let plan = if let Some(sorting) = &self.sorting {
-            plan.read_set_transform(SortConfig {
-                paired: layout == RunLayout::Paired,
-                memory_budget: sorting.memory_budget,
-                temp_dir: sorting.temp_dir.clone(),
-                dedup: sorting.dedup,
+
+        let plan = if settings.merge_pairs && layout == RunLayout::Paired {
+            plan.merge_pairs(crate::pair_merge::MergePairsConfig {
+                min_overlap: settings.merge_min_overlap,
+                max_mismatch_rate: settings.merge_max_mismatch_rate,
+                min_correction_delta_q: settings.merge_min_correction_delta_q,
             })
         } else {
             plan
         };
 
-        plan.orphan_policy(OrphanPolicy::DropPair).build()
-    }
+        let plan = plan.max_ns(settings.max_ns);
+        let plan = match settings.adapter_preset.catalog() {
+            Some(catalog) => plan.trim_adapters(catalog),
+            None => plan,
+        };
+
+        let plan = plan
+            .quality_trim(settings.trim_min_q)
+            .min_length(settings.min_length)
+            .min_mean_q(settings.min_mean_q)
+            .min_entropy(settings.min_entropy);
+
+        match settings.bin_qualities {
+            Some(count) => plan.quality_bin(count),
+            None => plan,
+        }
+    };
+
+    let plan = if settings.sort || settings.dedup {
+        let sorting = sorting.ok_or_else(|| InternalError::PlanInvariant {
+            detail: "sorting requested without prepared resources".to_owned(),
+        })?;
+
+        plan.read_set_transform(SortConfig {
+            paired: layout == RunLayout::Paired,
+            memory_budget: sorting.memory_budget,
+            temp_dir: sorting.temp_dir.clone(),
+            dedup: settings.dedup,
+        })
+    } else {
+        plan
+    };
+
+    plan.orphan_policy(OrphanPolicy::DropPair).build()
 }
 
 /// Run the CLI-selected ingress path to completion.
@@ -445,19 +523,20 @@ fn run_ena(
     }
 }
 
-impl RunContext<SingleEnd> {
+impl SingleEndContext {
     fn open_local(fastq: PathBuf, output_args: OutputArgs) -> Result<Self> {
         let reader =
             File::open(&fastq).map_err(|source| UnavailableInputError::OpenLocalFastq {
                 path: fastq.clone(),
                 source,
             })?;
+
         let output = output_args.resolve_single()?;
+
         Ok(Self {
             source: SingleSource::Local { input: fastq },
             readers: Box::new(reader),
             output,
-            _layout: PhantomData,
         })
     }
 
@@ -467,13 +546,13 @@ impl RunContext<SingleEnd> {
         output_args: OutputArgs,
     ) -> Result<Self> {
         let output = output_args.resolve_single()?;
+
         Ok(Self {
             source: SingleSource::Ena {
                 accession: accession.clone(),
             },
             readers: Box::new(reader),
             output,
-            _layout: PhantomData,
         })
     }
 
@@ -482,86 +561,60 @@ impl RunContext<SingleEnd> {
             source,
             readers: reader,
             mut output,
-            _layout,
         } = self;
-        let mut plan = config.build(RunLayout::Single)?;
+
         let mut observer = run_observer(config, source.input_label())?;
-        // build out the mutable state needed to run the application loop
-        let mut parser = parse_fastx_reader(reader).map_err(|source_error| {
-            error::constructors::single_parser_error(
-                source.input_origin(),
-                source.input_label(),
-                &config.admission_policy,
-                &observer,
-                source_error,
-            )
-        })?;
         let mut progress = ProgressReporter::new(ui.progress_mode, config.progress_every);
         let started_at = Instant::now();
-        let admission = RecordAdmission::new(&source, config.admission_policy);
 
-        while let Some(next_record) = parser.next() {
-            let parsed_record = match next_record {
-                Ok(record) if record.format() == Format::Fastq => record,
-                Ok(record) => {
-                    return Err(error::constructors::single_unsupported_format_error(
-                        source.input_origin(),
-                        source.input_label(),
-                        record.format(),
-                    ));
-                }
-                Err(error) => {
-                    return single_parser_failure(
-                        &source,
-                        config.admission_policy,
-                        &mut observer,
-                        error,
-                    );
-                }
-            };
-            let Some(record) = admission.single(&parsed_record, &mut observer)? else {
-                continue;
-            };
-            plan.execute(ActiveUnit::Single(record), &mut observer, &mut output)?;
+        let control = RunControl::default();
+        let input = Input::Single(single::Input::new(reader, &source));
 
-            progress.maybe_report(&observer);
-        }
+        config
+            .run_for(input.layout(), &control)?
+            .with_progress(&mut progress)
+            .process(input, &mut observer, &mut output)?;
 
-        let counts = plan.finish(&mut observer, &mut output)?;
-        config.record_sort_completion(&counts, false, &mut observer)?;
         progress.finish();
+
         let output_result = output.finish();
         let report_result = observer.finish_invalid_input_report();
+
         output_result?;
         report_result?;
+
         let summary = report::RunSummary::from_observer(
             source.summary_context(),
             &observer,
             started_at.elapsed(),
         );
+
         if ui.show_summary {
             report::print_summary(&summary);
         }
+
         if let Some(path) = &config.summary {
             report::write_summary_json(path, &summary)?;
         }
+
         Ok(())
     }
 }
 
-impl RunContext<PairedEnd> {
+impl PairedEndContext {
     fn open_local_interleaved(fastq: PathBuf, output_args: OutputArgs) -> Result<Self> {
         let reader =
             File::open(&fastq).map_err(|source| UnavailableInputError::OpenLocalFastq {
                 path: fastq.clone(),
                 source,
             })?;
+
         let output = output_args.resolve_paired()?;
+
         Ok(Self {
             source: PairedSource::LocalInterleaved { input: fastq },
             readers: PairedReaders::Interleaved(Box::new(reader)),
             output,
-            _layout: PhantomData,
         })
     }
 
@@ -570,11 +623,14 @@ impl RunContext<PairedEnd> {
             path: r1.clone(),
             source,
         })?;
+
         let reader2 = File::open(&r2).map_err(|source| UnavailableInputError::OpenLocalFastq {
             path: r2.clone(),
             source,
         })?;
+
         let output = output_args.resolve_paired()?;
+
         Ok(Self {
             source: PairedSource::LocalSplit {
                 input1: r1,
@@ -585,7 +641,6 @@ impl RunContext<PairedEnd> {
                 right: Box::new(reader2),
             },
             output,
-            _layout: PhantomData,
         })
     }
 
@@ -596,6 +651,7 @@ impl RunContext<PairedEnd> {
         output_args: OutputArgs,
     ) -> Result<Self> {
         let output = output_args.resolve_paired()?;
+
         Ok(Self {
             source: PairedSource::Ena {
                 accession: accession.clone(),
@@ -605,815 +661,1345 @@ impl RunContext<PairedEnd> {
                 right: Box::new(r2),
             },
             output,
-            _layout: PhantomData,
         })
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "paired run orchestration intentionally keeps split and interleaved parser loops local to RunContext"
-    )]
     fn run(self, config: &RunConfig, ui: &UiPolicy) -> Result<()> {
         let Self {
             source,
             readers,
             mut output,
-            _layout,
         } = self;
-        let mut plan = config.build(RunLayout::Paired)?;
+
         let mut observer = run_observer(config, source.input_label())?;
         let mut progress = ProgressReporter::new(ui.progress_mode, config.progress_every);
         let started_at = Instant::now();
-        let admission = RecordAdmission::<PairedEnd>::new(&source, config.admission_policy);
 
-        match readers {
-            PairedReaders::Split { left, right } => {
-                let mut parser_r1 = parse_fastx_reader(left).map_err(|source_error| {
-                    error::constructors::left_parser_error(
-                        source.left_input_origin(),
-                        source.input_label(),
-                        &config.admission_policy,
-                        &observer,
-                        source_error,
-                    )
-                })?;
-                let mut parser_r2 = parse_fastx_reader(right).map_err(|source_error| {
-                    error::constructors::right_parser_error(
-                        source.right_input_origin(),
-                        source.input_label(),
-                        &config.admission_policy,
-                        &observer,
-                        source_error,
-                    )
-                })?;
-
-                loop {
-                    let next_r1 = parser_r1.next();
-                    let next_r2 = parser_r2.next();
-
-                    match (next_r1, next_r2) {
-                        (Some(record_r1), Some(record_r2)) => {
-                            observer.pairs_seen += 1;
-                            let parsed_r1 = match record_r1 {
-                                Ok(record) if record.format() == Format::Fastq => {
-                                    observer.record_seen(record.raw_seq().len());
-                                    Ok(record)
-                                }
-                                Ok(record) => {
-                                    if let Err(right_failure) = record_r2 {
-                                        if parser_failure_has_record_slot(&right_failure) {
-                                            observer.invalid_pairs += 1;
-                                        }
-                                        return right_parser_failure(
-                                            &source,
-                                            config.admission_policy,
-                                            &mut observer,
-                                            right_failure,
-                                        );
-                                    }
-                                    return Err(
-                                        error::constructors::left_unsupported_format_error(
-                                            source.left_input_origin(),
-                                            source.input_label(),
-                                            record.format(),
-                                        ),
-                                    );
-                                }
-                                Err(error) if error.kind == ParseErrorKind::UnequalLengths => {
-                                    observer.record_unparsed_seen();
-                                    Err(error)
-                                }
-                                Err(error) => {
-                                    return left_parser_failure(
-                                        &source,
-                                        config.admission_policy,
-                                        &mut observer,
-                                        error,
-                                    );
-                                }
-                            };
-                            let parsed_r2 = match record_r2 {
-                                Ok(record) if record.format() == Format::Fastq => {
-                                    observer.record_seen(record.raw_seq().len());
-                                    Ok(record)
-                                }
-                                Ok(record) => {
-                                    if let Err(left_failure) = parsed_r1 {
-                                        observer.invalid_pairs += 1;
-                                        observer.terminal_paired_parser_failure(
-                                            MateSide::Left,
-                                            &left_failure,
-                                            config.admission_policy,
-                                        )?;
-                                        return Err(error::constructors::left_parser_error(
-                                            source.left_input_origin(),
-                                            source.input_label(),
-                                            &config.admission_policy,
-                                            &observer,
-                                            left_failure,
-                                        ));
-                                    }
-                                    return Err(
-                                        error::constructors::right_unsupported_format_error(
-                                            source.right_input_origin(),
-                                            source.input_label(),
-                                            record.format(),
-                                        ),
-                                    );
-                                }
-                                Err(error) if error.kind == ParseErrorKind::UnequalLengths => {
-                                    observer.record_unparsed_seen();
-                                    Err(error)
-                                }
-                                Err(error) => {
-                                    let right_has_record_slot =
-                                        parser_failure_has_record_slot(&error);
-                                    if parsed_r1.is_err() || right_has_record_slot {
-                                        observer.invalid_pairs += 1;
-                                    }
-                                    if right_has_record_slot {
-                                        observer.record_unparsed_seen();
-                                    }
-                                    if let Err(left_failure) = &parsed_r1 {
-                                        observer.terminal_paired_parser_failure(
-                                            MateSide::Left,
-                                            left_failure,
-                                            config.admission_policy,
-                                        )?;
-                                    }
-                                    return finish_right_parser_failure(
-                                        &source,
-                                        config.admission_policy,
-                                        &mut observer,
-                                        error,
-                                    );
-                                }
-                            };
-
-                            if parsed_r1.is_err() || parsed_r2.is_err() {
-                                observer.invalid_pairs += 1;
-                            }
-                            let parsed_r1 = match parsed_r1 {
-                                Ok(record) => record,
-                                Err(left_failure) => {
-                                    observer.terminal_paired_parser_failure(
-                                        MateSide::Left,
-                                        &left_failure,
-                                        config.admission_policy,
-                                    )?;
-                                    if let Err(right_failure) = &parsed_r2 {
-                                        observer.terminal_paired_parser_failure(
-                                            MateSide::Right,
-                                            right_failure,
-                                            config.admission_policy,
-                                        )?;
-                                    }
-                                    return Err(error::constructors::left_parser_error(
-                                        source.left_input_origin(),
-                                        source.input_label(),
-                                        &config.admission_policy,
-                                        &observer,
-                                        left_failure,
-                                    ));
-                                }
-                            };
-                            let parsed_r2 = match parsed_r2 {
-                                Ok(record) => record,
-                                Err(right_failure) => {
-                                    return finish_right_parser_failure(
-                                        &source,
-                                        config.admission_policy,
-                                        &mut observer,
-                                        right_failure,
-                                    );
-                                }
-                            };
-
-                            let left = admission.left_record(&parsed_r1, &observer)?;
-                            let right = admission.right_record(&parsed_r2, &observer)?;
-
-                            let Some(pair) = admission.admit_pair(left, right, &mut observer)?
-                            else {
-                                continue;
-                            };
-
-                            plan.execute(ActiveUnit::Pair(pair), &mut observer, &mut output)?;
-                            progress.maybe_report(&observer);
-                        }
-                        (None, None) => break,
-                        (Some(record_r1), None) => {
-                            let parsed = match record_r1 {
-                                Ok(record) if record.format() == Format::Fastq => record,
-                                Ok(record) => {
-                                    return Err(
-                                        error::constructors::left_unsupported_format_error(
-                                            source.left_input_origin(),
-                                            source.input_label(),
-                                            record.format(),
-                                        ),
-                                    );
-                                }
-                                Err(error) => {
-                                    return left_parser_failure(
-                                        &source,
-                                        config.admission_policy,
-                                        &mut observer,
-                                        error,
-                                    );
-                                }
-                            };
-                            admission.missing_right(&parsed, &mut observer)?;
-                        }
-                        (None, Some(record_r2)) => {
-                            let parsed = match record_r2 {
-                                Ok(record) if record.format() == Format::Fastq => record,
-                                Ok(record) => {
-                                    return Err(
-                                        error::constructors::right_unsupported_format_error(
-                                            source.right_input_origin(),
-                                            source.input_label(),
-                                            record.format(),
-                                        ),
-                                    );
-                                }
-                                Err(error) => {
-                                    return right_parser_failure(
-                                        &source,
-                                        config.admission_policy,
-                                        &mut observer,
-                                        error,
-                                    );
-                                }
-                            };
-                            admission.missing_left(&parsed, &mut observer)?;
-                        }
-                    }
-                }
-            }
+        let input = match readers {
             PairedReaders::Interleaved(reader) => {
-                let mut parser = parse_fastx_reader(reader).map_err(|source_error| {
-                    error::constructors::left_parser_error(
-                        source.left_input_origin(),
-                        source.input_label(),
-                        &config.admission_policy,
-                        &observer,
-                        source_error,
-                    )
-                })?;
-                let mut left_buffer = InterleavedLeftBuffer::default();
-
-                loop {
-                    let next_left = parser.next();
-                    let Some(left_record) = next_left else {
-                        break;
-                    };
-
-                    let parsed_left = match left_record {
-                        Ok(record) if record.format() == Format::Fastq => record,
-                        Ok(record) => {
-                            return Err(error::constructors::left_unsupported_format_error(
-                                source.left_input_origin(),
-                                source.input_label(),
-                                record.format(),
-                            ));
-                        }
-                        Err(error) => {
-                            if parser_failure_has_record_slot(&error) {
-                                observer.invalid_pairs += 1;
-                            }
-                            return left_parser_failure(
-                                &source,
-                                config.admission_policy,
-                                &mut observer,
-                                error,
-                            );
-                        }
-                    };
-                    let left = admission.buffered_left_record(
-                        &parsed_left,
-                        &observer,
-                        &mut left_buffer,
-                    )?;
-                    observer.record_seen(left.into_record().sequence().len());
-
-                    let next_right = parser.next();
-                    let Some(right_record) = next_right else {
-                        admission.missing_right_record(left, &mut observer)?;
-                        break;
-                    };
-                    observer.pairs_seen += 1;
-                    let parsed_right = match right_record {
-                        Ok(record) if record.format() == Format::Fastq => {
-                            observer.record_seen(record.raw_seq().len());
-                            record
-                        }
-                        Ok(record) => {
-                            return Err(error::constructors::right_unsupported_format_error(
-                                source.right_input_origin(),
-                                source.input_label(),
-                                record.format(),
-                            ));
-                        }
-                        Err(error) => {
-                            if parser_failure_has_record_slot(&error) {
-                                observer.invalid_pairs += 1;
-                            }
-                            return right_parser_failure(
-                                &source,
-                                config.admission_policy,
-                                &mut observer,
-                                error,
-                            );
-                        }
-                    };
-                    let right = admission.right_record(&parsed_right, &observer)?;
-
-                    let Some(pair) = admission.admit_pair(left, right, &mut observer)? else {
-                        continue;
-                    };
-
-                    plan.execute(ActiveUnit::Pair(pair), &mut observer, &mut output)?;
-                    progress.maybe_report(&observer);
-                }
+                Input::Paired(paired::Input::interleaved(reader, &source)?)
             }
-        }
+            PairedReaders::Split { left, right } => {
+                Input::Paired(paired::Input::split(left, right, &source)?)
+            }
+        };
 
-        let counts = plan.finish(&mut observer, &mut output)?;
-        config.record_sort_completion(&counts, true, &mut observer)?;
+        let control = RunControl::default();
+        config
+            .run_for(input.layout(), &control)?
+            .with_progress(&mut progress)
+            .process(input, &mut observer, &mut output)?;
+
         progress.finish();
+
         let output_result = output.finish();
         let report_result = observer.finish_invalid_input_report();
+
         output_result?;
         report_result?;
+
         let summary = report::RunSummary::from_observer(
             source.summary_context(),
             &observer,
             started_at.elapsed(),
         );
+
         if ui.show_summary {
             report::print_summary(&summary);
         }
+
         if let Some(path) = &config.summary {
             report::write_summary_json(path, &summary)?;
         }
+
         Ok(())
     }
 }
 
-#[derive(Default)]
-struct InterleavedLeftBuffer {
-    header: Vec<u8>,
-    sequence: Vec<u8>,
-    quality: Vec<u8>,
+// Upload readers are decoded and have already been checked for empty/non-FASTQ input.
+fn open_parser(
+    reader: Box<dyn std::io::Read + Send>,
+    origin: InputOrigin<'_>,
+) -> std::result::Result<Box<dyn FastxReader>, ParseError> {
+    #[cfg(feature = "server")]
+    if matches!(origin, InputOrigin::Uploaded) {
+        return Ok(Box::new(FastqReader::new(reader)));
+    }
+
+    let _ = origin;
+    parse_fastx_reader(reader)
 }
 
-impl InterleavedLeftBuffer {
-    fn copy_from<'buffer>(
-        &'buffer mut self,
-        header: &[u8],
-        sequence: &[u8],
-        quality: &[u8],
-    ) -> RecordView<'buffer> {
-        self.header.clear();
-        self.sequence.clear();
-        self.quality.clear();
+enum Input<'a> {
+    Single(single::Input<'a>),
 
-        self.header.extend_from_slice(header);
-        self.sequence.extend_from_slice(sequence);
-        self.quality.extend_from_slice(quality);
+    Paired(paired::Input<'a>),
+}
 
-        RecordView::new(&self.header, &self.sequence, &self.quality)
+impl Input<'_> {
+    fn layout(&self) -> RunLayout {
+        match self {
+            Self::Single(_) => RunLayout::Single,
+            Self::Paired(_) => RunLayout::Paired,
+        }
     }
 }
 
-fn single_parser_failure<T>(
-    source: &SingleSource,
-    policy: AdmissionPolicy,
-    observer: &mut RunObserver,
-    error: ParseError,
-) -> Result<T> {
-    let source_label = source.input_label();
-    if matches!(
-        &error.kind,
-        ParseErrorKind::Io | ParseErrorKind::UnknownFormat | ParseErrorKind::EmptyFile
-    ) {
-        return Err(error::constructors::single_parser_error(
+/// Own the scientific plan and the controls that govern its entire lifetime.
+pub(crate) struct Run<'a> {
+    plan: ExecutablePlan,
+    settings: &'a ProcessingSettings,
+    control: &'a RunControl,
+    progress: Option<&'a mut ProgressReporter>,
+    layout: RunLayout,
+}
+
+impl<'a> Run<'a> {
+    pub(crate) fn new(
+        plan: ExecutablePlan,
+        settings: &'a ProcessingSettings,
+        control: &'a RunControl,
+        layout: RunLayout,
+    ) -> Self {
+        Self {
+            plan: plan.with_control(control),
+            settings,
+            control,
+            progress: None,
+            layout,
+        }
+    }
+
+    fn with_progress(mut self, progress: &'a mut ProgressReporter) -> Self {
+        self.progress = Some(progress);
+
+        self
+    }
+
+    fn process(
+        mut self,
+        input: Input<'_>,
+        observer: &mut RunObserver,
+        output: &mut dyn UnitOutput,
+    ) -> Result<()> {
+        if self.layout != input.layout() {
+            return Err(InternalError::PlanInvariant {
+                detail: "run layout disagrees with input".to_owned(),
+            }
+            .into());
+        }
+
+        match input {
+            Input::Single(input) => single::process(input, &mut self, observer, output)?,
+            Input::Paired(input) => paired::process(input, &mut self, observer, output)?,
+        }
+
+        self.finish_at_eof(observer, output)
+    }
+
+    /// Process a validated, decoded upload. The caller owns output finalization.
+    #[cfg(feature = "server")]
+    pub(crate) fn process_uploaded(
+        self,
+        reader: Box<dyn std::io::Read + Send>,
+        observer: &mut RunObserver,
+        output: &mut dyn UnitOutput,
+    ) -> Result<()> {
+        let guard = DropGuard::new(self.control, RunControl::cancel);
+
+        if self.settings.on_invalid_input != crate::config::AdmissionPolicy::Error {
+            return Err(UsageError::UploadedSkipUnsupported.into());
+        }
+
+        let result = match self.layout {
+            RunLayout::Single => {
+                let source = SingleSource::Uploaded;
+                let input = Input::Single(single::Input::new(reader, &source));
+
+                self.process(input, observer, output)
+            }
+            RunLayout::Paired => {
+                let source = PairedSource::Uploaded;
+                let input = Input::Paired(paired::Input::interleaved(reader, &source)?);
+
+                self.process(input, observer, output)
+            }
+        };
+
+        if result.is_ok() {
+            DropGuard::dismiss(guard);
+        }
+
+        result
+    }
+
+    fn execute(
+        &mut self,
+        unit: ActiveUnit<'_>,
+        observer: &mut RunObserver,
+        output: &mut dyn UnitOutput,
+    ) -> Result<()> {
+        self.plan.execute(unit, observer, output)?;
+
+        if let Some(progress) = self.progress.as_deref_mut() {
+            progress.maybe_report(observer);
+        }
+
+        Ok(())
+    }
+
+    fn finish_at_eof(self, observer: &mut RunObserver, output: &mut dyn UnitOutput) -> Result<()> {
+        self.control.check()?;
+
+        let layout = self.layout;
+        let counts = self.plan.finish(observer, output)?;
+
+        record_sort_completion(
+            self.settings.sort || self.settings.dedup,
+            self.settings.dedup,
+            &counts,
+            layout == RunLayout::Paired,
+            observer,
+        )
+    }
+}
+
+mod single {
+    use needletail::{
+        errors::{ParseError, ParseErrorKind},
+        parser::{FastxReader, Format, SequenceRecord},
+    };
+
+    use crate::{
+        config::AdmissionPolicy,
+        error::{self, Result},
+        observer::{InvalidInputEvent, RunObserver},
+        pipeline::{Run, SingleSource, open_parser},
+        plan::{ActiveUnit, UnitOutput},
+        record::RecordView,
+    };
+
+    pub(super) struct Admission<'a> {
+        source: &'a SingleSource,
+        policy: AdmissionPolicy,
+    }
+
+    impl<'source> Admission<'source> {
+        pub(super) fn new(source: &'source SingleSource, policy: AdmissionPolicy) -> Self {
+            Self { source, policy }
+        }
+
+        fn open(
+            &self,
+            reader: Box<dyn std::io::Read + Send>,
+            observer: &RunObserver,
+        ) -> Result<Box<dyn FastxReader>> {
+            open_parser(reader, self.source.input_origin()).map_err(|error| {
+                error::constructors::single_parser_error(
+                    self.source.input_origin(),
+                    self.source.input_label(),
+                    &self.policy,
+                    observer,
+                    error,
+                )
+            })
+        }
+
+        pub(super) fn admit_record<'record>(
+            &self,
+            record: RecordView<'record>,
+            observer: &mut RunObserver,
+        ) -> Result<Option<RecordView<'record>>> {
+            if record.sequence().len() == record.quality().len() {
+                return Ok(Some(record));
+            }
+
+            self.record_length_mismatch(record, observer)?;
+
+            match self.policy {
+                AdmissionPolicy::Error => {
+                    Err(error::constructors::record_length_error(record, None))
+                }
+
+                AdmissionPolicy::Skip => {
+                    Self::warn_length_mismatch(record, observer);
+
+                    Ok(None)
+                }
+            }
+        }
+
+        fn record_length_mismatch(
+            &self,
+            record: RecordView<'_>,
+            observer: &mut RunObserver,
+        ) -> Result<()> {
+            observer.invalid_reads += 1;
+            observer.record_invalid_input(InvalidInputEvent::SequenceQualityLengthMismatch {
+                source: record.source_display(),
+                mate: None,
+                header: String::from_utf8_lossy(record.header()).into_owned(),
+                sequence_len: record.sequence().len(),
+                quality_len: record.quality().len(),
+                reads_seen: observer.reads_seen,
+                pairs_seen: None,
+                continued: self.policy == AdmissionPolicy::Skip,
+            })?;
+
+            Ok(())
+        }
+
+        fn warn_length_mismatch(record: RecordView<'_>, observer: &mut RunObserver) {
+            if observer.should_emit_invalid_input_warning() {
+                tracing::warn!(
+                    source = %record.source_display(),
+                    mate = "single",
+                    header = %String::from_utf8_lossy(record.header()),
+                    sequence_len = record.sequence().len(),
+                    quality_len = record.quality().len(),
+                    "skipping input record with mismatched sequence and quality lengths"
+                );
+            } else if observer.should_emit_invalid_input_suppressed_notice() {
+                tracing::warn!("further invalid-input warnings suppressed");
+            }
+        }
+    }
+
+    impl Admission<'_> {
+        pub(super) fn single<'record>(
+            &'record self,
+            parsed_record: &'record SequenceRecord<'_>,
+            observer: &mut RunObserver,
+        ) -> Result<Option<RecordView<'record>>> {
+            let sequence = parsed_record.raw_seq();
+            let quality = parsed_record.qual().ok_or_else(|| {
+                error::constructors::missing_single_quality_error(
+                    self.source.input_origin(),
+                    self.source.input_label(),
+                    observer,
+                )
+            })?;
+
+            let record = RecordView::new(parsed_record.id(), sequence, quality)
+                .with_source(self.source.input_source());
+
+            observer.record_seen(sequence.len());
+
+            self.admit_record(record, observer)
+        }
+    }
+
+    pub(super) fn single_parser_failure<T>(
+        source: &SingleSource,
+        policy: AdmissionPolicy,
+        observer: &mut RunObserver,
+        error: ParseError,
+    ) -> Result<T> {
+        let source_label = source.input_label();
+
+        if matches!(
+            &error.kind,
+            ParseErrorKind::Io | ParseErrorKind::UnknownFormat | ParseErrorKind::EmptyFile
+        ) {
+            return Err(error::constructors::single_parser_error(
+                source.input_origin(),
+                source_label,
+                &policy,
+                observer,
+                error,
+            ));
+        }
+
+        observer.record_unparsed_seen();
+        observer.terminal_single_parser_failure(&error, policy)?;
+
+        Err(error::constructors::single_parser_error(
             source.input_origin(),
             source_label,
             &policy,
             observer,
             error,
-        ));
+        ))
     }
-    observer.record_unparsed_seen();
-    observer.terminal_single_parser_failure(&error, policy)?;
-    Err(error::constructors::single_parser_error(
-        source.input_origin(),
-        source_label,
-        &policy,
-        observer,
-        error,
-    ))
-}
 
-fn left_parser_failure<T>(
-    source: &PairedSource,
-    policy: AdmissionPolicy,
-    observer: &mut RunObserver,
-    error: ParseError,
-) -> Result<T> {
-    let source_label = source.input_label();
-    if matches!(
-        &error.kind,
-        ParseErrorKind::Io | ParseErrorKind::UnknownFormat | ParseErrorKind::EmptyFile
-    ) {
-        return Err(error::constructors::left_parser_error(
-            source.left_input_origin(),
-            source_label,
-            &policy,
-            observer,
-            error,
-        ));
+    pub(super) struct Input<'a> {
+        source: &'a SingleSource,
+        reader: Box<dyn std::io::Read + Send>,
     }
-    observer.record_unparsed_seen();
-    observer.terminal_paired_parser_failure(MateSide::Left, &error, policy)?;
-    Err(error::constructors::left_parser_error(
-        source.left_input_origin(),
-        source_label,
-        &policy,
-        observer,
-        error,
-    ))
-}
 
-fn right_parser_failure<T>(
-    source: &PairedSource,
-    policy: AdmissionPolicy,
-    observer: &mut RunObserver,
-    error: ParseError,
-) -> Result<T> {
-    if parser_failure_has_record_slot(&error) {
-        observer.record_unparsed_seen();
-    }
-    finish_right_parser_failure(source, policy, observer, error)
-}
-
-fn finish_right_parser_failure<T>(
-    source: &PairedSource,
-    policy: AdmissionPolicy,
-    observer: &mut RunObserver,
-    error: ParseError,
-) -> Result<T> {
-    let source_label = source.input_label();
-    if matches!(
-        &error.kind,
-        ParseErrorKind::Io | ParseErrorKind::UnknownFormat | ParseErrorKind::EmptyFile
-    ) {
-        return Err(error::constructors::right_parser_error(
-            source.right_input_origin(),
-            source_label,
-            &policy,
-            observer,
-            error,
-        ));
-    }
-    observer.terminal_paired_parser_failure(MateSide::Right, &error, policy)?;
-    Err(error::constructors::right_parser_error(
-        source.right_input_origin(),
-        source_label,
-        &policy,
-        observer,
-        error,
-    ))
-}
-
-fn parser_failure_has_record_slot(error: &ParseError) -> bool {
-    !matches!(
-        &error.kind,
-        ParseErrorKind::Io | ParseErrorKind::UnknownFormat | ParseErrorKind::EmptyFile
-    )
-}
-
-struct RecordAdmission<'source, L: RecordLayout> {
-    source: &'source L::Source,
-    policy: AdmissionPolicy,
-    _layout: PhantomData<L>,
-}
-
-impl<'source, L: RecordLayout> RecordAdmission<'source, L> {
-    fn new(source: &'source L::Source, policy: AdmissionPolicy) -> Self {
-        Self {
-            source,
-            policy,
-            _layout: PhantomData,
+    impl<'a> Input<'a> {
+        pub(super) fn new(reader: Box<dyn std::io::Read + Send>, source: &'a SingleSource) -> Self {
+            Self { source, reader }
         }
     }
 
-    fn admit_record<'record>(
-        &self,
-        record: RecordView<'record>,
-        mate: Option<MateSide>,
-        pairs_seen: Option<u64>,
+    pub(super) fn process(
+        input: Input<'_>,
+        run: &mut Run<'_>,
         observer: &mut RunObserver,
-    ) -> Result<Option<RecordView<'record>>> {
-        if record.sequence().len() == record.quality().len() {
-            return Ok(Some(record));
+        output: &mut dyn UnitOutput,
+    ) -> Result<()> {
+        let Input { source, reader } = input;
+
+        let admission = Admission::new(source, run.settings.on_invalid_input);
+
+        run.control.check()?;
+
+        let mut parser = admission.open(reader, observer)?;
+
+        loop {
+            run.control.check()?;
+
+            let Some(next_record) = parser.next() else {
+                return Ok(());
+            };
+
+            let parsed = match next_record {
+                Ok(record) if record.format() == Format::Fastq => record,
+                Ok(record) => {
+                    return Err(error::constructors::single_unsupported_format_error(
+                        source.input_origin(),
+                        source.input_label(),
+                        record.format(),
+                    ));
+                }
+                Err(error) => {
+                    return single_parser_failure(
+                        source,
+                        run.settings.on_invalid_input,
+                        observer,
+                        error,
+                    );
+                }
+            };
+
+            let Some(record) = admission.single(&parsed, observer)? else {
+                continue;
+            };
+
+            run.execute(ActiveUnit::Single(record), observer, output)?;
+        }
+    }
+}
+
+mod paired {
+    use std::io::Read;
+
+    use crate::{
+        error::{InternalError, PairedInputLayout, Result},
+        observer::RunObserver,
+        pipeline::{PairedSource, Run},
+        plan::UnitOutput,
+    };
+
+    pub(super) use self::admission::Admission;
+
+    /// Constructors establish that reader layout agrees with input provenance.
+    pub(super) struct Input<'a> {
+        source: &'a PairedSource,
+        readers: Readers,
+    }
+
+    enum Readers {
+        Split {
+            left: Box<dyn Read + Send>,
+            right: Box<dyn Read + Send>,
+        },
+
+        Interleaved(Box<dyn Read + Send>),
+    }
+
+    impl<'a> Input<'a> {
+        pub(super) fn interleaved(
+            reader: Box<dyn Read + Send>,
+            source: &'a PairedSource,
+        ) -> Result<Self> {
+            Self::check_layout(source, PairedInputLayout::Interleaved)?;
+
+            Ok(Self {
+                source,
+                readers: Readers::Interleaved(reader),
+            })
         }
 
-        self.record_length_mismatch(record, mate, pairs_seen, observer)?;
+        pub(super) fn split(
+            left: Box<dyn Read + Send>,
+            right: Box<dyn Read + Send>,
+            source: &'a PairedSource,
+        ) -> Result<Self> {
+            Self::check_layout(source, PairedInputLayout::Split)?;
 
-        match self.policy {
-            AdmissionPolicy::Error => Err(error::constructors::record_length_error(record, mate)),
-            AdmissionPolicy::Skip => {
-                Self::warn_length_mismatch(record, mate, observer);
-                Ok(None)
+            Ok(Self {
+                source,
+                readers: Readers::Split { left, right },
+            })
+        }
+
+        fn check_layout(source: &PairedSource, expected: PairedInputLayout) -> Result<()> {
+            if !matches!(
+                (source.input_layout(), expected),
+                (PairedInputLayout::Split, PairedInputLayout::Split)
+                    | (
+                        PairedInputLayout::Interleaved,
+                        PairedInputLayout::Interleaved
+                    )
+            ) {
+                return Err(InternalError::PlanInvariant {
+                    detail: "paired reader layout disagrees with input provenance".to_owned(),
+                }
+                .into());
+            }
+
+            Ok(())
+        }
+    }
+
+    /// A skipped physical slot is not end-of-input.
+    enum Step {
+        Continue,
+
+        Eof,
+    }
+
+    pub(super) fn process(
+        input: Input<'_>,
+        run: &mut Run<'_>,
+        observer: &mut RunObserver,
+        output: &mut dyn UnitOutput,
+    ) -> Result<()> {
+        let admission = Admission::new(input.source, run.settings.on_invalid_input);
+
+        run.control.check()?;
+
+        match input.readers {
+            Readers::Split { left, right } => {
+                let mut reader =
+                    split::Reader::open(left, right, &admission, run.control, observer)?;
+
+                while let Step::Continue = reader.step(&admission, run, observer, output)? {}
+            }
+            Readers::Interleaved(input) => {
+                let mut reader = interleaved::Reader::open(input, &admission, observer)?;
+
+                while let Step::Continue = reader.step(&admission, run, observer, output)? {}
             }
         }
-    }
 
-    fn record_length_mismatch(
-        &self,
-        record: RecordView<'_>,
-        mate: Option<MateSide>,
-        pairs_seen: Option<u64>,
-        observer: &mut RunObserver,
-    ) -> Result<()> {
-        observer.invalid_reads += 1;
-        observer.record_invalid_input(InvalidInputEvent::SequenceQualityLengthMismatch {
-            source: record.source_display(),
-            mate,
-            header: String::from_utf8_lossy(record.header()).into_owned(),
-            sequence_len: record.sequence().len(),
-            quality_len: record.quality().len(),
-            reads_seen: observer.reads_seen,
-            pairs_seen,
-            continued: self.policy == AdmissionPolicy::Skip,
-        })?;
         Ok(())
     }
 
-    fn warn_length_mismatch(
-        record: RecordView<'_>,
-        mate: Option<MateSide>,
-        observer: &mut RunObserver,
-    ) {
-        let mate = match mate {
-            Some(MateSide::Left) => "left",
-            Some(MateSide::Right) => "right",
-            None => "single",
+    mod admission {
+        use needletail::{
+            errors::{ParseError, ParseErrorKind},
+            parser::{FastxReader, Format, SequenceRecord},
         };
-        if observer.should_emit_invalid_input_warning() {
-            tracing::warn!(
-                source = %record.source_display(),
-                mate,
-                header = %String::from_utf8_lossy(record.header()),
-                sequence_len = record.sequence().len(),
-                quality_len = record.quality().len(),
-                "skipping input record with mismatched sequence and quality lengths"
-            );
-        } else if observer.should_emit_invalid_input_suppressed_notice() {
-            tracing::warn!("further invalid-input warnings suppressed");
-        }
-    }
-}
+        use std::io::Read;
 
-impl RecordAdmission<'_, SingleEnd> {
-    fn single<'record>(
-        &'record self,
-        parsed_record: &'record SequenceRecord<'_>,
-        observer: &mut RunObserver,
-    ) -> Result<Option<RecordView<'record>>> {
-        let sequence = parsed_record.raw_seq();
-        let quality = parsed_record.qual().ok_or_else(|| {
-            error::constructors::missing_single_quality_error(
-                self.source.input_origin(),
-                self.source.input_label(),
-                observer,
-            )
-        })?;
-        let record = RecordView::new(parsed_record.id(), sequence, quality)
-            .with_source(self.source.input_source());
-
-        observer.record_seen(sequence.len());
-
-        self.admit_record(record, None, None, observer)
-    }
-}
-
-impl<'source> RecordAdmission<'source, PairedEnd> {
-    fn left_record<'record>(
-        &'record self,
-        parsed_record: &'record SequenceRecord<'_>,
-        observer: &RunObserver,
-    ) -> Result<MateRecord<'record, LeftMate>> {
-        let sequence = parsed_record.raw_seq();
-        let quality = parsed_record.qual().ok_or_else(|| {
-            error::constructors::missing_left_quality_error(
-                self.source.left_input_origin(),
-                self.source.input_label(),
-                observer,
-            )
-        })?;
-        Ok(RecordView::new(parsed_record.id(), sequence, quality)
-            .with_source(self.source.input_source())
-            .into())
-    }
-
-    fn right_record<'record>(
-        &'record self,
-        parsed_record: &'record SequenceRecord<'_>,
-        observer: &RunObserver,
-    ) -> Result<MateRecord<'record, RightMate>> {
-        let sequence = parsed_record.raw_seq();
-        let quality = parsed_record.qual().ok_or_else(|| {
-            error::constructors::missing_right_quality_error(
-                self.source.right_input_origin(),
-                self.source.input_label(),
-                observer,
-            )
-        })?;
-        Ok(RecordView::new(parsed_record.id(), sequence, quality)
-            .with_source(self.source.input_source())
-            .into())
-    }
-
-    fn missing_right(
-        &self,
-        parsed_record: &SequenceRecord<'_>,
-        observer: &mut RunObserver,
-    ) -> Result<()> {
-        let record = self.left_record(parsed_record, observer)?;
-        observer.record_seen(record.into_record().sequence().len());
-        self.missing_right_record(record, observer)
-    }
-
-    fn missing_left(
-        &self,
-        parsed_record: &SequenceRecord<'_>,
-        observer: &mut RunObserver,
-    ) -> Result<()> {
-        let record = self.right_record(parsed_record, observer)?;
-        observer.record_seen(record.into_record().sequence().len());
-        self.missing_left_record(record, observer)
-    }
-
-    fn missing_right_record(
-        &self,
-        left: MateRecord<'_, LeftMate>,
-        observer: &mut RunObserver,
-    ) -> Result<()> {
-        let record = left.into_record();
-        let source = record.source_display();
-        let header = String::from_utf8_lossy(record.header()).into_owned();
-        let continued = self.policy == AdmissionPolicy::Skip;
-        observer.record_invalid_input(InvalidInputEvent::MissingMate {
-            source: source.clone(),
-            present_mate: MateSide::Left,
-            header: header.clone(),
-            reads_seen: observer.reads_seen,
-            pairs_seen: observer.pairs_seen,
-            continued,
-        })?;
-        match self.policy {
-            AdmissionPolicy::Error => Err(error::constructors::left_record_count_error(
-                self.source.left_input_origin(),
-                self.source.input_layout(),
-                source,
-                header,
-                observer,
-            )),
-            AdmissionPolicy::Skip => {
-                if observer.should_emit_invalid_input_warning() {
-                    tracing::warn!(source, header, "skipping left record without a right mate");
-                } else if observer.should_emit_invalid_input_suppressed_notice() {
-                    tracing::warn!("further invalid-input warnings suppressed");
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn missing_left_record(
-        &self,
-        right: MateRecord<'_, RightMate>,
-        observer: &mut RunObserver,
-    ) -> Result<()> {
-        let record = right.into_record();
-        let source = record.source_display();
-        let header = String::from_utf8_lossy(record.header()).into_owned();
-        let continued = self.policy == AdmissionPolicy::Skip;
-        observer.record_invalid_input(InvalidInputEvent::MissingMate {
-            source: source.clone(),
-            present_mate: MateSide::Right,
-            header: header.clone(),
-            reads_seen: observer.reads_seen,
-            pairs_seen: observer.pairs_seen,
-            continued,
-        })?;
-
-        match self.policy {
-            AdmissionPolicy::Error => Err(error::constructors::right_record_count_error(
-                self.source.right_input_origin(),
-                self.source.input_layout(),
-                source,
-                header,
-                observer,
-            )),
-            AdmissionPolicy::Skip => {
-                if observer.should_emit_invalid_input_warning() {
-                    tracing::warn!(source, header, "skipping right record without a left mate");
-                } else if observer.should_emit_invalid_input_suppressed_notice() {
-                    tracing::warn!("further invalid-input warnings suppressed");
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn buffered_left_record<'record>(
-        &'record self,
-        parsed_record: &SequenceRecord<'_>,
-        observer: &RunObserver,
-        buffer: &'record mut InterleavedLeftBuffer,
-    ) -> Result<MateRecord<'record, LeftMate>>
-    where
-        'source: 'record,
-    {
-        let sequence = parsed_record.raw_seq();
-        let quality = parsed_record.qual().ok_or_else(|| {
-            error::constructors::missing_left_quality_error(
-                self.source.left_input_origin(),
-                self.source.input_label(),
-                observer,
-            )
-        })?;
-
-        Ok(buffer
-            .copy_from(parsed_record.id(), sequence, quality)
-            .with_source(self.source.input_source())
-            .into())
-    }
-
-    fn admit_pair<'record>(
-        &self,
-        left: impl Into<MateRecord<'record, LeftMate>>,
-        right: impl Into<MateRecord<'record, RightMate>>,
-        observer: &mut RunObserver,
-    ) -> Result<Option<RecordPair<'record>>> {
-        let error = match RecordPair::try_new(left.into(), right.into()) {
-            Ok(pair) => return Ok(Some(pair)),
-            Err(error) => error,
+        use crate::{
+            config::AdmissionPolicy,
+            error::{self, PairConstructionError, Result},
+            observer::{InvalidInputEvent, RunObserver},
+            pipeline::{PairedSource, open_parser, paired::interleaved::LeftBuffer},
+            record::{LeftMate, MateRecord, MateSide, RecordPair, RecordView, RightMate},
         };
 
-        observer.invalid_pairs += 1;
-        let continued = self.policy == AdmissionPolicy::Skip;
-        let source = self.source.input_label();
+        /// Length failures retain their physical slot until both mates are classified.
+        enum MateSlot<'a> {
+            Fastq(SequenceRecord<'a>),
 
-        match error {
-            PairConstructionError::LeftRecordLength { .. }
-            | PairConstructionError::RightRecordLength { .. } => observer.invalid_reads += 1,
-            PairConstructionError::BothRecordLengths { .. } => observer.invalid_reads += 2,
-            PairConstructionError::LeftHeaderClaimsRight { .. }
-            | PairConstructionError::RightHeaderClaimsLeft { .. }
-            | PairConstructionError::BothHeadersContradictPositions { .. }
-            | PairConstructionError::IdentifierMismatch { .. } => {}
+            UnequalLengths(ParseError),
         }
 
-        observer.record_invalid_input(InvalidInputEvent::PairConstructionFailure {
-            source: source.clone(),
-            error,
-            reads_seen: observer.reads_seen,
-            pairs_seen: observer.pairs_seen,
-            continued,
-        })?;
+        pub(in crate::pipeline) struct Admission<'a> {
+            source: &'a PairedSource,
+            policy: AdmissionPolicy,
+        }
 
-        match self.policy {
-            AdmissionPolicy::Skip => {
-                if observer.should_emit_invalid_input_warning() {
-                    tracing::warn!(
+        impl<'source> Admission<'source> {
+            pub(in crate::pipeline) fn left_record<'record>(
+                &'record self,
+                parsed_record: &'record SequenceRecord<'_>,
+                observer: &RunObserver,
+            ) -> Result<MateRecord<'record, LeftMate>> {
+                let sequence = parsed_record.raw_seq();
+                let quality = parsed_record.qual().ok_or_else(|| {
+                    error::constructors::missing_left_quality_error(
+                        self.source.left_input_origin(),
+                        self.source.input_label(),
+                        observer,
+                    )
+                })?;
+
+                Ok(RecordView::new(parsed_record.id(), sequence, quality)
+                    .with_source(self.source.input_source())
+                    .into())
+            }
+
+            pub(in crate::pipeline) fn right_record<'record>(
+                &'record self,
+                parsed_record: &'record SequenceRecord<'_>,
+                observer: &RunObserver,
+            ) -> Result<MateRecord<'record, RightMate>> {
+                let sequence = parsed_record.raw_seq();
+                let quality = parsed_record.qual().ok_or_else(|| {
+                    error::constructors::missing_right_quality_error(
+                        self.source.right_input_origin(),
+                        self.source.input_label(),
+                        observer,
+                    )
+                })?;
+
+                Ok(RecordView::new(parsed_record.id(), sequence, quality)
+                    .with_source(self.source.input_source())
+                    .into())
+            }
+
+            pub(in crate::pipeline) fn missing_right(
+                &self,
+                parsed_record: &SequenceRecord<'_>,
+                observer: &mut RunObserver,
+            ) -> Result<()> {
+                let record = self.left_record(parsed_record, observer)?;
+
+                observer.record_seen(record.into_record().sequence().len());
+
+                self.missing_right_record(record, observer)
+            }
+
+            pub(in crate::pipeline) fn missing_left(
+                &self,
+                parsed_record: &SequenceRecord<'_>,
+                observer: &mut RunObserver,
+            ) -> Result<()> {
+                let record = self.right_record(parsed_record, observer)?;
+
+                observer.record_seen(record.into_record().sequence().len());
+
+                self.missing_left_record(record, observer)
+            }
+
+            pub(in crate::pipeline) fn missing_right_record(
+                &self,
+                left: MateRecord<'_, LeftMate>,
+                observer: &mut RunObserver,
+            ) -> Result<()> {
+                let record = left.into_record();
+                let source = record.source_display();
+                let header = String::from_utf8_lossy(record.header()).into_owned();
+                let continued = self.policy == AdmissionPolicy::Skip;
+
+                observer.record_invalid_input(InvalidInputEvent::MissingMate {
+                    source: source.clone(),
+                    present_mate: MateSide::Left,
+                    header: header.clone(),
+                    reads_seen: observer.reads_seen,
+                    pairs_seen: observer.pairs_seen,
+                    continued,
+                })?;
+
+                match self.policy {
+                    AdmissionPolicy::Error => Err(error::constructors::left_record_count_error(
+                        self.source.left_input_origin(),
+                        self.source.input_layout(),
                         source,
-                        pair_error = %error,
-                        "skipping paired input that failed construction"
-                    );
-                } else if observer.should_emit_invalid_input_suppressed_notice() {
-                    tracing::warn!("further invalid-input warnings suppressed");
+                        header,
+                        observer,
+                    )),
+
+                    AdmissionPolicy::Skip => {
+                        if observer.should_emit_invalid_input_warning() {
+                            tracing::warn!(
+                                source,
+                                header,
+                                "skipping left record without a right mate"
+                            );
+                        } else if observer.should_emit_invalid_input_suppressed_notice() {
+                            tracing::warn!("further invalid-input warnings suppressed");
+                        }
+
+                        Ok(())
+                    }
                 }
-                Ok(None)
             }
-            AdmissionPolicy::Error => Err(error::constructors::pair_construction_error(
-                self.source.left_input_origin(),
-                source,
+
+            pub(in crate::pipeline) fn missing_left_record(
+                &self,
+                right: MateRecord<'_, RightMate>,
+                observer: &mut RunObserver,
+            ) -> Result<()> {
+                let record = right.into_record();
+                let source = record.source_display();
+                let header = String::from_utf8_lossy(record.header()).into_owned();
+                let continued = self.policy == AdmissionPolicy::Skip;
+
+                observer.record_invalid_input(InvalidInputEvent::MissingMate {
+                    source: source.clone(),
+                    present_mate: MateSide::Right,
+                    header: header.clone(),
+                    reads_seen: observer.reads_seen,
+                    pairs_seen: observer.pairs_seen,
+                    continued,
+                })?;
+
+                match self.policy {
+                    AdmissionPolicy::Error => Err(error::constructors::right_record_count_error(
+                        self.source.right_input_origin(),
+                        self.source.input_layout(),
+                        source,
+                        header,
+                        observer,
+                    )),
+
+                    AdmissionPolicy::Skip => {
+                        if observer.should_emit_invalid_input_warning() {
+                            tracing::warn!(
+                                source,
+                                header,
+                                "skipping right record without a left mate"
+                            );
+                        } else if observer.should_emit_invalid_input_suppressed_notice() {
+                            tracing::warn!("further invalid-input warnings suppressed");
+                        }
+
+                        Ok(())
+                    }
+                }
+            }
+
+            pub(super) fn buffered_left_record<'record>(
+                &'record self,
+                parsed_record: &SequenceRecord<'_>,
+                observer: &RunObserver,
+                buffer: &'record mut LeftBuffer,
+            ) -> Result<MateRecord<'record, LeftMate>>
+            where
+                'source: 'record,
+            {
+                let sequence = parsed_record.raw_seq();
+                let quality = parsed_record.qual().ok_or_else(|| {
+                    error::constructors::missing_left_quality_error(
+                        self.source.left_input_origin(),
+                        self.source.input_label(),
+                        observer,
+                    )
+                })?;
+
+                Ok(buffer
+                    .copy_from(parsed_record.id(), sequence, quality)
+                    .with_source(self.source.input_source())
+                    .into())
+            }
+
+            pub(in crate::pipeline) fn admit_pair<'record>(
+                &self,
+                left: impl Into<MateRecord<'record, LeftMate>>,
+                right: impl Into<MateRecord<'record, RightMate>>,
+                observer: &mut RunObserver,
+            ) -> Result<Option<RecordPair<'record>>> {
+                let error = match RecordPair::try_new(left.into(), right.into()) {
+                    Ok(pair) => return Ok(Some(pair)),
+                    Err(error) => error,
+                };
+
+                observer.invalid_pairs += 1;
+
+                let continued = self.policy == AdmissionPolicy::Skip;
+                let source = self.source.input_label();
+
+                match error {
+                    PairConstructionError::LeftRecordLength { .. }
+                    | PairConstructionError::RightRecordLength { .. } => {
+                        observer.invalid_reads += 1;
+                    }
+                    PairConstructionError::BothRecordLengths { .. } => observer.invalid_reads += 2,
+                    PairConstructionError::LeftHeaderClaimsRight { .. }
+                    | PairConstructionError::RightHeaderClaimsLeft { .. }
+                    | PairConstructionError::BothHeadersContradictPositions { .. }
+                    | PairConstructionError::IdentifierMismatch { .. } => {}
+                }
+
+                observer.record_invalid_input(InvalidInputEvent::PairConstructionFailure {
+                    source: source.clone(),
+                    error,
+                    reads_seen: observer.reads_seen,
+                    pairs_seen: observer.pairs_seen,
+                    continued,
+                })?;
+
+                match self.policy {
+                    AdmissionPolicy::Skip => {
+                        if observer.should_emit_invalid_input_warning() {
+                            tracing::warn!(
+                                source,
+                                pair_error = %error,
+                                "skipping paired input that failed construction"
+                            );
+                        } else if observer.should_emit_invalid_input_suppressed_notice() {
+                            tracing::warn!("further invalid-input warnings suppressed");
+                        }
+
+                        Ok(None)
+                    }
+
+                    AdmissionPolicy::Error => Err(error::constructors::pair_construction_error(
+                        self.source.left_input_origin(),
+                        source,
+                        error,
+                    )),
+                }
+            }
+        }
+
+        fn left_parser_failure<T>(
+            source: &PairedSource,
+            policy: AdmissionPolicy,
+            observer: &mut RunObserver,
+            error: ParseError,
+        ) -> Result<T> {
+            let source_label = source.input_label();
+
+            if matches!(
+                &error.kind,
+                ParseErrorKind::Io | ParseErrorKind::UnknownFormat | ParseErrorKind::EmptyFile
+            ) {
+                return Err(error::constructors::left_parser_error(
+                    source.left_input_origin(),
+                    source_label,
+                    &policy,
+                    observer,
+                    error,
+                ));
+            }
+
+            observer.record_unparsed_seen();
+            observer.terminal_paired_parser_failure(MateSide::Left, &error, policy)?;
+
+            Err(error::constructors::left_parser_error(
+                source.left_input_origin(),
+                source_label,
+                &policy,
+                observer,
                 error,
-            )),
+            ))
+        }
+
+        fn right_parser_failure<T>(
+            source: &PairedSource,
+            policy: AdmissionPolicy,
+            observer: &mut RunObserver,
+            error: ParseError,
+        ) -> Result<T> {
+            if parser_failure_has_record_slot(&error) {
+                observer.record_unparsed_seen();
+            }
+
+            finish_right_parser_failure(source, policy, observer, error)
+        }
+
+        fn finish_right_parser_failure<T>(
+            source: &PairedSource,
+            policy: AdmissionPolicy,
+            observer: &mut RunObserver,
+            error: ParseError,
+        ) -> Result<T> {
+            let source_label = source.input_label();
+
+            if matches!(
+                &error.kind,
+                ParseErrorKind::Io | ParseErrorKind::UnknownFormat | ParseErrorKind::EmptyFile
+            ) {
+                return Err(error::constructors::right_parser_error(
+                    source.right_input_origin(),
+                    source_label,
+                    &policy,
+                    observer,
+                    error,
+                ));
+            }
+
+            observer.terminal_paired_parser_failure(MateSide::Right, &error, policy)?;
+
+            Err(error::constructors::right_parser_error(
+                source.right_input_origin(),
+                source_label,
+                &policy,
+                observer,
+                error,
+            ))
+        }
+
+        fn parser_failure_has_record_slot(error: &ParseError) -> bool {
+            !matches!(
+                &error.kind,
+                ParseErrorKind::Io | ParseErrorKind::UnknownFormat | ParseErrorKind::EmptyFile
+            )
+        }
+
+        impl<'a> Admission<'a> {
+            pub(in crate::pipeline) fn new(
+                source: &'a PairedSource,
+                policy: AdmissionPolicy,
+            ) -> Self {
+                Self { source, policy }
+            }
+
+            pub(super) fn open(
+                &self,
+                reader: Box<dyn Read + Send>,
+                mate: MateSide,
+                observer: &RunObserver,
+            ) -> Result<Box<dyn FastxReader>> {
+                let source = self.source;
+                let origin = match mate {
+                    MateSide::Left => source.left_input_origin(),
+                    MateSide::Right => source.right_input_origin(),
+                };
+
+                open_parser(reader, origin)
+                    .map_err(|error| self.parser_error(mate, observer, error))
+            }
+
+            fn parser_error(
+                &self,
+                mate: MateSide,
+                observer: &RunObserver,
+                error: ParseError,
+            ) -> crate::error::RunError {
+                let source = self.source;
+                let policy = &self.policy;
+
+                match mate {
+                    MateSide::Left => error::constructors::left_parser_error(
+                        source.left_input_origin(),
+                        source.input_label(),
+                        policy,
+                        observer,
+                        error,
+                    ),
+
+                    MateSide::Right => error::constructors::right_parser_error(
+                        source.right_input_origin(),
+                        source.input_label(),
+                        policy,
+                        observer,
+                        error,
+                    ),
+                }
+            }
+
+            fn unsupported(&self, mate: MateSide, format: Format) -> crate::error::RunError {
+                let source = self.source;
+
+                match mate {
+                    MateSide::Left => error::constructors::left_unsupported_format_error(
+                        source.left_input_origin(),
+                        source.input_label(),
+                        format,
+                    ),
+
+                    MateSide::Right => error::constructors::right_unsupported_format_error(
+                        source.right_input_origin(),
+                        source.input_label(),
+                        format,
+                    ),
+                }
+            }
+
+            pub(super) fn parsed_slot<'record>(
+                &self,
+                slot: std::result::Result<SequenceRecord<'record>, ParseError>,
+                mate: MateSide,
+                observer: &mut RunObserver,
+                interleaved: bool,
+            ) -> Result<SequenceRecord<'record>> {
+                match slot {
+                    Ok(record) if record.format() == Format::Fastq => Ok(record),
+
+                    Ok(record) => Err(self.unsupported(mate, record.format())),
+
+                    Err(error) => {
+                        if interleaved && parser_failure_has_record_slot(&error) {
+                            observer.invalid_pairs += 1;
+                        }
+
+                        match mate {
+                            MateSide::Left => {
+                                left_parser_failure(self.source, self.policy, observer, error)
+                            }
+
+                            MateSide::Right => {
+                                right_parser_failure(self.source, self.policy, observer, error)
+                            }
+                        }
+                    }
+                }
+            }
+
+            /// Both wrappers stay alive in the reader step until execution returns.
+            pub(super) fn split_slots<'left, 'right>(
+                &self,
+                left: std::result::Result<SequenceRecord<'left>, ParseError>,
+                right: std::result::Result<SequenceRecord<'right>, ParseError>,
+                observer: &mut RunObserver,
+            ) -> Result<(SequenceRecord<'left>, SequenceRecord<'right>)> {
+                observer.pairs_seen += 1;
+
+                let (left, right) = match (left, right) {
+                    (Ok(record), Err(error)) if record.format() != Format::Fastq => {
+                        if parser_failure_has_record_slot(&error) {
+                            observer.invalid_pairs += 1;
+                        }
+
+                        return right_parser_failure(self.source, self.policy, observer, error);
+                    }
+
+                    slots => slots,
+                };
+
+                let left = self.classify_left(left, observer)?;
+                let (left, right) = match (left, right) {
+                    (MateSlot::UnequalLengths(error), Ok(record))
+                        if record.format() != Format::Fastq =>
+                    {
+                        observer.invalid_pairs += 1;
+                        observer.terminal_paired_parser_failure(
+                            MateSide::Left,
+                            &error,
+                            self.policy,
+                        )?;
+
+                        return Err(self.parser_error(MateSide::Left, observer, error));
+                    }
+
+                    slots => slots,
+                };
+
+                let right = self.classify_right(right, &left, observer)?;
+
+                if matches!(left, MateSlot::UnequalLengths(_))
+                    || matches!(right, MateSlot::UnequalLengths(_))
+                {
+                    observer.invalid_pairs += 1;
+                }
+
+                let left = match left {
+                    MateSlot::Fastq(record) => record,
+
+                    MateSlot::UnequalLengths(error) => {
+                        observer.terminal_paired_parser_failure(
+                            MateSide::Left,
+                            &error,
+                            self.policy,
+                        )?;
+
+                        if let MateSlot::UnequalLengths(error) = &right {
+                            observer.terminal_paired_parser_failure(
+                                MateSide::Right,
+                                error,
+                                self.policy,
+                            )?;
+                        }
+
+                        return Err(self.parser_error(MateSide::Left, observer, error));
+                    }
+                };
+
+                let right = match right {
+                    MateSlot::Fastq(record) => record,
+
+                    MateSlot::UnequalLengths(error) => {
+                        return finish_right_parser_failure(
+                            self.source,
+                            self.policy,
+                            observer,
+                            error,
+                        );
+                    }
+                };
+
+                Ok((left, right))
+            }
+
+            fn classify_left<'record>(
+                &self,
+                left: std::result::Result<SequenceRecord<'record>, ParseError>,
+                observer: &mut RunObserver,
+            ) -> Result<MateSlot<'record>> {
+                match left {
+                    Ok(record) if record.format() == Format::Fastq => {
+                        observer.record_seen(record.raw_seq().len());
+
+                        Ok(MateSlot::Fastq(record))
+                    }
+
+                    Ok(record) => Err(self.unsupported(MateSide::Left, record.format())),
+
+                    Err(error) if error.kind == ParseErrorKind::UnequalLengths => {
+                        observer.record_unparsed_seen();
+
+                        Ok(MateSlot::UnequalLengths(error))
+                    }
+
+                    Err(error) => left_parser_failure(self.source, self.policy, observer, error),
+                }
+            }
+
+            fn classify_right<'record>(
+                &self,
+                right: std::result::Result<SequenceRecord<'record>, ParseError>,
+                left: &MateSlot<'_>,
+                observer: &mut RunObserver,
+            ) -> Result<MateSlot<'record>> {
+                match right {
+                    Ok(record) if record.format() == Format::Fastq => {
+                        observer.record_seen(record.raw_seq().len());
+
+                        Ok(MateSlot::Fastq(record))
+                    }
+
+                    Ok(record) => Err(self.unsupported(MateSide::Right, record.format())),
+
+                    Err(error) if error.kind == ParseErrorKind::UnequalLengths => {
+                        observer.record_unparsed_seen();
+
+                        Ok(MateSlot::UnequalLengths(error))
+                    }
+
+                    Err(error) => {
+                        let has_slot = parser_failure_has_record_slot(&error);
+
+                        if matches!(left, MateSlot::UnequalLengths(_)) || has_slot {
+                            observer.invalid_pairs += 1;
+                        }
+
+                        if has_slot {
+                            observer.record_unparsed_seen();
+                        }
+
+                        if let MateSlot::UnequalLengths(error) = left {
+                            observer.terminal_paired_parser_failure(
+                                MateSide::Left,
+                                error,
+                                self.policy,
+                            )?;
+                        }
+
+                        finish_right_parser_failure(self.source, self.policy, observer, error)
+                    }
+                }
+            }
+        }
+    }
+
+    mod split {
+        use std::io::Read;
+
+        use needletail::parser::FastxReader;
+
+        use crate::{
+            control::RunControl,
+            error::Result,
+            observer::RunObserver,
+            pipeline::{
+                Run,
+                paired::{Step, admission::Admission},
+            },
+            plan::{ActiveUnit, UnitOutput},
+            record::MateSide,
+        };
+
+        pub(super) struct Reader {
+            left: Box<dyn FastxReader>,
+            right: Box<dyn FastxReader>,
+        }
+
+        impl Reader {
+            pub(super) fn open(
+                left: Box<dyn Read + Send>,
+                right: Box<dyn Read + Send>,
+                admission: &Admission<'_>,
+                control: &RunControl,
+                observer: &RunObserver,
+            ) -> Result<Self> {
+                let left = admission.open(left, MateSide::Left, observer)?;
+
+                control.check()?;
+
+                let right = admission.open(right, MateSide::Right, observer)?;
+
+                Ok(Self { left, right })
+            }
+
+            pub(super) fn step(
+                &mut self,
+                admission: &Admission<'_>,
+                run: &mut Run<'_>,
+                observer: &mut RunObserver,
+                output: &mut dyn UnitOutput,
+            ) -> Result<Step> {
+                run.control.check()?;
+
+                let left = self.left.next();
+
+                if !matches!(&left, Some(Err(_))) {
+                    run.control.check()?;
+                }
+
+                let right = self.right.next();
+
+                match (left, right) {
+                    (None, None) => Ok(Step::Eof),
+
+                    (Some(left), None) => {
+                        let parsed =
+                            admission.parsed_slot(left, MateSide::Left, observer, false)?;
+                        admission.missing_right(&parsed, observer)?;
+
+                        Ok(Step::Continue)
+                    }
+
+                    (None, Some(right)) => {
+                        let parsed =
+                            admission.parsed_slot(right, MateSide::Right, observer, false)?;
+                        admission.missing_left(&parsed, observer)?;
+
+                        Ok(Step::Continue)
+                    }
+
+                    (Some(left), Some(right)) => {
+                        let (left, right) = admission.split_slots(left, right, observer)?;
+                        let left = admission.left_record(&left, observer)?;
+                        let right = admission.right_record(&right, observer)?;
+
+                        let Some(pair) = admission.admit_pair(left, right, observer)? else {
+                            return Ok(Step::Continue);
+                        };
+
+                        run.execute(ActiveUnit::Pair(pair), observer, output)?;
+
+                        Ok(Step::Continue)
+                    }
+                }
+            }
+        }
+    }
+
+    mod interleaved {
+        use std::io::Read;
+
+        use needletail::parser::FastxReader;
+
+        use crate::{
+            error::Result,
+            observer::RunObserver,
+            pipeline::{
+                Run,
+                paired::{Step, admission::Admission},
+            },
+            plan::{ActiveUnit, UnitOutput},
+            record::{MateSide, RecordView},
+        };
+
+        #[derive(Default)]
+        pub(super) struct LeftBuffer {
+            header: Vec<u8>,
+            sequence: Vec<u8>,
+            quality: Vec<u8>,
+        }
+
+        impl LeftBuffer {
+            pub(super) fn copy_from<'buffer>(
+                &'buffer mut self,
+                header: &[u8],
+                sequence: &[u8],
+                quality: &[u8],
+            ) -> RecordView<'buffer> {
+                self.header.clear();
+                self.sequence.clear();
+                self.quality.clear();
+
+                self.header.extend_from_slice(header);
+                self.sequence.extend_from_slice(sequence);
+                self.quality.extend_from_slice(quality);
+
+                RecordView::new(&self.header, &self.sequence, &self.quality)
+            }
+        }
+
+        pub(super) struct Reader {
+            parser: Box<dyn FastxReader>,
+            left_buffer: LeftBuffer,
+        }
+
+        impl Reader {
+            pub(super) fn open(
+                input: Box<dyn Read + Send>,
+                admission: &Admission<'_>,
+                observer: &RunObserver,
+            ) -> Result<Self> {
+                let parser = admission.open(input, MateSide::Left, observer)?;
+
+                Ok(Self {
+                    parser,
+                    left_buffer: LeftBuffer::default(),
+                })
+            }
+
+            pub(super) fn step(
+                &mut self,
+                admission: &Admission<'_>,
+                run: &mut Run<'_>,
+                observer: &mut RunObserver,
+                output: &mut dyn UnitOutput,
+            ) -> Result<Step> {
+                run.control.check()?;
+
+                let Some(left) = self.parser.next() else {
+                    return Ok(Step::Eof);
+                };
+
+                let parsed_left = admission.parsed_slot(left, MateSide::Left, observer, true)?;
+                let left = admission.buffered_left_record(
+                    &parsed_left,
+                    observer,
+                    &mut self.left_buffer,
+                )?;
+
+                observer.record_seen(left.into_record().sequence().len());
+                run.control.check()?;
+
+                let Some(right) = self.parser.next() else {
+                    admission.missing_right_record(left, observer)?;
+
+                    return Ok(Step::Eof);
+                };
+
+                observer.pairs_seen += 1;
+
+                let parsed_right = admission.parsed_slot(right, MateSide::Right, observer, true)?;
+                observer.record_seen(parsed_right.raw_seq().len());
+
+                let right = admission.right_record(&parsed_right, observer)?;
+
+                let Some(pair) = admission.admit_pair(left, right, observer)? else {
+                    return Ok(Step::Continue);
+                };
+
+                run.execute(ActiveUnit::Pair(pair), observer, output)?;
+
+                Ok(Step::Continue)
+            }
         }
     }
 }
 
 fn run_observer(config: &RunConfig, source_label: String) -> Result<RunObserver> {
     let mut observer = RunObserver::new(source_label);
+
     if let Some(path) = &config.invalid_input_report {
         observer.set_invalid_input_report(InvalidInputReport::create(path)?);
     }
+
     Ok(observer)
 }
 
@@ -1423,11 +2009,11 @@ mod tests {
         error::Error as _,
         fs::{self, File},
         io::{self, Cursor, Read, Write as _},
-        marker::PhantomData,
         path::{Path, PathBuf},
         process::ExitCode,
     };
 
+    use clap::Parser;
     use color_eyre::{Result, eyre::bail};
     use needletail::{
         errors::{ErrorPosition, ParseError, ParseErrorKind},
@@ -1436,69 +2022,107 @@ mod tests {
     };
     use tempfile::tempdir;
 
+    #[cfg(feature = "server")]
     use crate::{
-        adapter::AdapterPreset,
-        cli::{AdmissionPolicy, Cli},
+        output::{OutputSettings, OutputStream},
+        pipeline::Run,
+    };
+
+    use crate::{
+        cli::Cli,
+        config::{AdmissionPolicy, ProcessingContext, ProcessingSettings},
+        control::RunControl,
         ena::Accession,
         error::{
             EnaContentProblem, IndeterminateInputError, IoError, MalformedInputError, RunError,
         },
-        filter::MinLengthFilter,
-        observer::{InvalidInputEvent, InvalidInputReport, RunObserver},
-        output::{
-            InterleavedOutput, OutputArgs, OutputEncoding, OutputFormat, PairedRecordOutput,
-            SingleOutput, SingleRecordOutput, StreamSink,
+        filter::{
+            MinLengthFilter,
+            minimizer::{MinimizerFilter, SelectionPolicy},
         },
-        plan::{ActiveUnit, BuildPlan, Execute, ExecutionOutcome, Plan, ReadSetStats},
+        observer::{InvalidInputEvent, InvalidInputReport, RunObserver},
+        output::{OutputArgs, OutputEncoding, OutputFormat},
+        pipeline::{
+            Input, InputOrigin, PairedEndContext, PairedSource, RunConfig, SingleEndContext,
+            SingleSource, build_plan, paired, record_sort_completion,
+            single::{self, single_parser_failure},
+        },
+        plan::{
+            ActiveUnit, BuildPlan, ExecutablePlan, Execute, ExecutionOutcome, Plan, ReadSetStats,
+        },
         record::{MateSide, RecordPair, RecordView},
+        report::RunLayout,
         sort::SortConfig,
     };
 
-    use super::{
-        InputOrigin, PairedEnd, PairedEndContext, PairedSource, RecordAdmission, RunConfig,
-        SingleEnd, SingleEndContext, SingleSource, single_parser_failure,
-    };
+    #[test]
+    fn paired_input_construction_checks_layout_without_opening_parsers() {
+        let interleaved = PairedSource::LocalInterleaved {
+            input: PathBuf::from("interleaved.fastq"),
+        };
+        let split = PairedSource::LocalSplit {
+            input1: PathBuf::from("left.fastq"),
+            input2: PathBuf::from("right.fastq"),
+        };
+        let reader = || Box::new(Cursor::new(Vec::<u8>::new()));
 
-    fn single_output_for_vec(format: OutputFormat) -> SingleOutput<StreamSink<Vec<u8>>> {
-        SingleOutput::new(StreamSink::new(Vec::new(), format))
+        assert!(paired::Input::interleaved(reader(), &interleaved).is_ok());
+        assert!(paired::Input::split(reader(), reader(), &split).is_ok());
+
+        assert!(matches!(
+            paired::Input::interleaved(reader(), &split),
+            Err(RunError::Internal(_))
+        ));
+        assert!(matches!(
+            paired::Input::split(reader(), reader(), &interleaved),
+            Err(RunError::Internal(_))
+        ));
     }
 
-    fn interleaved_output_for_vec(format: OutputFormat) -> InterleavedOutput<StreamSink<Vec<u8>>> {
-        InterleavedOutput::new(StreamSink::new(Vec::new(), format))
+    #[test]
+    fn run_rejects_mismatched_layout_before_reading() -> Result<()> {
+        let config = RunConfig::try_from(&test_cli())?;
+        let control = RunControl::default();
+        let source = SingleSource::Local {
+            input: PathBuf::from("missing.fastq"),
+        };
+        let input = Input::Single(single::Input::new(
+            Box::new(Cursor::new(Vec::<u8>::new())),
+            &source,
+        ));
+        let mut observer = RunObserver::new("test".to_owned());
+        let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
+
+        let result =
+            config
+                .run_for(RunLayout::Paired, &control)?
+                .process(input, &mut observer, &mut output);
+
+        assert!(matches!(result, Err(RunError::Internal(_))));
+        assert_eq!(observer.reads_seen, 0);
+
+        Ok(())
     }
 
     fn test_cli() -> Cli {
         Cli {
+            #[cfg(feature = "server")]
+            command: None,
             index_kmer_length: None,
             index_window_size: None,
             save_enrich_index: None,
             save_deplete_index: None,
             enrich_index: None,
             deplete_index: None,
-            enrich_min_hits: None,
-            deplete_min_hits: None,
-            selection_policy: None,
             ena: None,
             input: None,
             paired: false,
             in1: None,
             in2: None,
-            min_length: 50,
-            max_ns: 4,
-            min_mean_q: 20.0,
-            trim_min_q: 20,
-            bin_qualities: None,
-            adapter_preset: AdapterPreset::None,
-            merge_pairs: false,
-            passthrough: false,
+            processing: ProcessingSettings::default(),
             sorting: crate::cli::SortArgs::default(),
-            merge_min_overlap: 10,
-            merge_max_mismatch_rate: 0.2,
-            merge_min_correction_delta_q: 0,
-            min_entropy: 0.0,
             output_format: OutputFormat::Fastq,
             output_encoding: None,
-            on_invalid_input: AdmissionPolicy::Error,
             out: None,
             out1: None,
             out2: None,
@@ -1510,6 +2134,301 @@ mod tests {
         }
     }
 
+    fn execute_configured_plan(
+        mut plan: ExecutablePlan,
+        units: &[ActiveUnit<'_>],
+    ) -> Result<(Vec<u8>, Vec<ReadSetStats>, u64)> {
+        let mut observer = RunObserver::new("configuration parity".to_owned());
+        let mut output = Vec::new();
+
+        let mut sink = |outcome: &ExecutionOutcome<'_>, observer: &mut RunObserver| {
+            for record in outcome.emitted() {
+                output.push(b'@');
+                output.extend_from_slice(record.header());
+                output.push(b'\n');
+                output.extend_from_slice(record.sequence());
+                output.extend_from_slice(b"\n+\n");
+                output.extend_from_slice(record.quality());
+                output.push(b'\n');
+                observer.record_emitted(record.sequence().len());
+            }
+
+            Ok(())
+        };
+
+        for &unit in units {
+            plan.execute(unit, &mut observer, &mut sink)?;
+        }
+
+        let counts = plan.finish(&mut observer, &mut sink)?;
+
+        Ok((output, counts, observer.reads_rejected))
+    }
+
+    #[test]
+    fn scientific_sorting_settings_require_resources() -> Result<()> {
+        let settings: ProcessingSettings = serde_json::from_str(r#"{"dedup":true}"#)?;
+        assert!(build_plan(&settings, RunLayout::Single, None, None).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_selection_must_match_independent_json_settings() -> Result<()> {
+        let index = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/deacon-0.19.1/exact-k7-w3.idx");
+        let selection =
+            MinimizerFilter::load(Some(&index), 1, None, 2, SelectionPolicy::DepletionVeto)?;
+
+        for json in [
+            "{}",
+            r#"{"enrich_min_hits":2}"#,
+            r#"{"deplete_min_hits":1}"#,
+            r#"{"enrich_min_hits":1,"selection_policy":"enrichment-rescue"}"#,
+            r#"{"enrich_min_hits":1,"passthrough":true}"#,
+        ] {
+            let settings: ProcessingSettings = serde_json::from_str(json)?;
+            assert!(
+                build_plan(&settings, RunLayout::Single, selection.as_ref(), None).is_err(),
+                "{json}"
+            );
+        }
+
+        let settings: ProcessingSettings =
+            serde_json::from_str(r#"{"enrich_min_hits":1,"min_length":0}"#)?;
+        assert!(build_plan(&settings, RunLayout::Single, None, None).is_err());
+
+        let plan = build_plan(&settings, RunLayout::Single, selection.as_ref(), None)?;
+        let units = [
+            ActiveUnit::Single(RecordView::new(b"hit", b"AAAAAAAAA", b"IIIIIIIII")),
+            ActiveUnit::Single(RecordView::new(b"miss", b"CCCCCCCCC", b"IIIIIIIII")),
+        ];
+        let actual = execute_configured_plan(plan, &units)?;
+
+        assert_eq!(actual.0, b"@hit\nAAAAAAAAA\n+\nIIIIIIIII\n");
+        assert_eq!(actual.2, 1);
+
+        let defaults = MinimizerFilter::builder()
+            .enrich_index(index.as_path())
+            .build(&[])?;
+        assert!(
+            build_plan(
+                &ProcessingSettings::default(),
+                RunLayout::Single,
+                defaults.as_ref(),
+                None
+            )
+            .is_ok()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_selection_must_match_two_index_policy() -> Result<()> {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/deacon-0.19.1");
+        let selection = MinimizerFilter::load(
+            Some(&fixtures.join("exact-k7-w3.idx")),
+            2,
+            Some(&fixtures.join("exact-k33-w3.idx")),
+            2,
+            SelectionPolicy::EnrichmentRescue,
+        )?;
+
+        for json in ["{}", r#"{"selection_policy":"depletion-veto"}"#] {
+            let settings: ProcessingSettings = serde_json::from_str(json)?;
+            assert!(
+                build_plan(&settings, RunLayout::Single, selection.as_ref(), None).is_err(),
+                "{json}"
+            );
+        }
+
+        let settings: ProcessingSettings =
+            serde_json::from_str(r#"{"selection_policy":"enrichment-rescue"}"#)?;
+        assert!(build_plan(&settings, RunLayout::Single, selection.as_ref(), None).is_ok());
+
+        Ok(())
+    }
+
+    #[test]
+    fn cli_and_json_build_equivalent_single_read_plans() -> Result<()> {
+        let units = [
+            ActiveUnit::Single(RecordView::new(b"trimmed", b"ACGT", b"II!!")),
+            ActiveUnit::Single(RecordView::new(b"good", b"TGCA", b"IIII")),
+            ActiveUnit::Single(RecordView::new(b"good", b"TGCA", b"IIII")),
+        ];
+        let cases: &[(&[&str], &str, &[u8])] = &[
+            (&[], "{}", b""),
+            (
+                &["--passthrough"],
+                r#"{"passthrough":true}"#,
+                b"@trimmed\nACGT\n+\nII!!\n@good\nTGCA\n+\nIIII\n@good\nTGCA\n+\nIIII\n",
+            ),
+            (
+                &["--min-length", "3"],
+                r#"{"min_length":3}"#,
+                b"@good\nTGCA\n+\nIIII\n@good\nTGCA\n+\nIIII\n",
+            ),
+            (
+                &["--min-length", "3", "--bin-qualities"],
+                r#"{"min_length":3,"bin_qualities":5}"#,
+                b"@good\nTGCA\n+\nEEEE\n@good\nTGCA\n+\nEEEE\n",
+            ),
+            (
+                &["--min-length", "3", "--sort"],
+                r#"{"min_length":3,"sort":true}"#,
+                b"@good\nTGCA\n+\nIIII\n@good\nTGCA\n+\nIIII\n",
+            ),
+            (
+                &["--min-length", "3", "--dedup"],
+                r#"{"min_length":3,"dedup":true}"#,
+                b"@good\nTGCA\n+\nIIII\n",
+            ),
+        ];
+        let resources = SortConfig {
+            paired: false,
+            memory_budget: 1_048_576,
+            temp_dir: None,
+            dedup: false,
+        };
+
+        for &(flags, json, expected) in cases {
+            let cli = Cli::try_parse_from(
+                ["nuclease", "--in", "unused.fastq"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )?;
+            let config = RunConfig::try_from(&cli)?;
+            let settings: ProcessingSettings = serde_json::from_str(json)?;
+            settings.validate(ProcessingContext::default())?;
+
+            let cli_plan = build_plan(
+                &config.processing,
+                RunLayout::Single,
+                config.selection.as_ref(),
+                config.sorting.as_ref(),
+            )?;
+            let json_plan = build_plan(&settings, RunLayout::Single, None, Some(&resources))?;
+            let actual = execute_configured_plan(json_plan, &units)?;
+
+            assert_eq!(actual, execute_configured_plan(cli_plan, &units)?, "{json}");
+            assert_eq!(actual.0, expected, "{json}");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn cli_and_json_build_equivalent_pair_merge_and_dedup_plans() -> Result<()> {
+        let cli = Cli::try_parse_from([
+            "nuclease",
+            "--in",
+            "unused.fastq",
+            "--paired",
+            "--merge-pairs",
+            "--merge-min-overlap",
+            "4",
+            "--min-length",
+            "1",
+            "--dedup",
+        ])?;
+        let config = RunConfig::try_from(&cli)?;
+        let settings: ProcessingSettings = serde_json::from_str(
+            r#"{"merge_pairs":true,"merge_min_overlap":4,"min_length":1,"dedup":true}"#,
+        )?;
+        settings.validate(ProcessingContext::default())?;
+
+        let pair = ActiveUnit::Pair(RecordPair::from_preserved_mates(
+            RecordView::new(
+                b"pair/1",
+                b"ACGTTGCAGTACGATCGTACGGAATTCGCCGATGACTGACCTAGGTCAGTACGATC",
+                b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+            ),
+            RecordView::new(
+                b"pair/2",
+                b"GATCGTACTGACCTAGGTCAGTCATCGGCGAATTCCGTACGATCGTACTGCAACGT",
+                b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+            ),
+        ));
+
+        let cli_plan = build_plan(
+            &config.processing,
+            RunLayout::Paired,
+            config.selection.as_ref(),
+            config.sorting.as_ref(),
+        )?;
+        let json_plan = build_plan(&settings, RunLayout::Paired, None, config.sorting.as_ref())?;
+        let actual = execute_configured_plan(json_plan, &[pair, pair])?;
+
+        assert_eq!(actual, execute_configured_plan(cli_plan, &[pair, pair])?);
+        assert_eq!(
+            actual.1,
+            [ReadSetStats {
+                ingested: 2,
+                ingested_reads: 2,
+                emitted: 1,
+                emitted_reads: 1,
+            }]
+        );
+
+        let mut parser = parse_fastx_reader(Cursor::new(actual.0))?;
+        assert_eq!(
+            parser.next().expect("merged record")?.raw_seq(),
+            b"ACGTTGCAGTACGATCGTACGGAATTCGCCGATGACTGACCTAGGTCAGTACGATC"
+        );
+        assert!(parser.next().is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn cli_and_json_share_prepared_selection_resources() -> Result<()> {
+        let index = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/deacon-0.19.1/exact-k7-w3.idx");
+        let cli = Cli::try_parse_from([
+            "nuclease",
+            "--in",
+            "unused.fastq",
+            "--enrich-index",
+            index.to_str().expect("fixture path is UTF-8"),
+            "--enrich-min-hits",
+            "1",
+            "--min-length",
+            "0",
+        ])?;
+        let config = RunConfig::try_from(&cli)?;
+        let settings: ProcessingSettings =
+            serde_json::from_str(r#"{"enrich_min_hits":1,"min_length":0}"#)?;
+        settings.validate(ProcessingContext {
+            enrichment: true,
+            ..ProcessingContext::default()
+        })?;
+
+        let units = [
+            ActiveUnit::Single(RecordView::new(b"hit", b"AAAAAAAAA", b"IIIIIIIII")),
+            ActiveUnit::Single(RecordView::new(b"miss", b"CCCCCCCCC", b"IIIIIIIII")),
+        ];
+        let cli_plan = build_plan(
+            &config.processing,
+            RunLayout::Single,
+            config.selection.as_ref(),
+            None,
+        )?;
+        let json_plan = build_plan(
+            &settings,
+            RunLayout::Single,
+            config.selection.as_ref(),
+            None,
+        )?;
+        let actual = execute_configured_plan(json_plan, &units)?;
+
+        assert_eq!(actual, execute_configured_plan(cli_plan, &units)?);
+        assert_eq!(actual.0, b"@hit\nAAAAAAAAA\n+\nIIIIIIIII\n");
+        assert_eq!(actual.2, 1);
+
+        Ok(())
+    }
+
     #[test]
     fn single_end_passthrough_preserves_fastq_bytes() -> Result<()> {
         let temp = tempdir()?;
@@ -1518,8 +2437,15 @@ mod tests {
         write_fixture(&input, expected)?;
 
         let reader = File::open(&input)?;
-        let output = single_output_for_vec(OutputFormat::Fastq);
-        let mut output = output;
+        let path = temp.path().join("output.fastq");
+        let mut output = OutputArgs::new(
+            OutputFormat::Fastq,
+            Some(OutputEncoding::Plain),
+            Some(path.clone()),
+            None,
+            None,
+        )
+        .resolve_single()?;
         let mut parser = parse_fastx_reader(reader)?;
         while let Some(parsed_record) = parser.next() {
             let parsed_record = parsed_record?;
@@ -1533,7 +2459,8 @@ mod tests {
             output.write_record(record)?;
         }
 
-        assert_eq!(output.into_inner().into_inner(), expected);
+        output.finish()?;
+        assert_eq!(std::fs::read(path)?, expected);
         Ok(())
     }
 
@@ -1555,8 +2482,15 @@ mod tests {
         write_fixture(&input, expected)?;
 
         let reader = File::open(&input)?;
-        let output = single_output_for_vec(OutputFormat::Fastq);
-        let mut output = output;
+        let path = temp.path().join("output.fastq");
+        let mut output = OutputArgs::new(
+            OutputFormat::Fastq,
+            Some(OutputEncoding::Plain),
+            Some(path.clone()),
+            None,
+            None,
+        )
+        .resolve_single()?;
         let mut parser = parse_fastx_reader(reader)?;
         while let Some(parsed_record) = parser.next() {
             let parsed_record = parsed_record?;
@@ -1570,7 +2504,8 @@ mod tests {
             output.write_record(record)?;
         }
 
-        assert_eq!(output.into_inner().into_inner(), expected);
+        output.finish()?;
+        assert_eq!(std::fs::read(path)?, expected);
         Ok(())
     }
 
@@ -1584,8 +2519,15 @@ mod tests {
         )?;
 
         let reader = File::open(&input)?;
-        let output = single_output_for_vec(OutputFormat::Fasta);
-        let mut output = output;
+        let path = temp.path().join("output.fasta");
+        let mut output = OutputArgs::new(
+            OutputFormat::Fasta,
+            Some(OutputEncoding::Plain),
+            Some(path.clone()),
+            None,
+            None,
+        )
+        .resolve_single()?;
         let mut parser = parse_fastx_reader(reader)?;
         while let Some(parsed_record) = parser.next() {
             let parsed_record = parsed_record?;
@@ -1599,8 +2541,9 @@ mod tests {
             output.write_record(record)?;
         }
 
+        output.finish()?;
         assert_eq!(
-            output.into_inner().into_inner(),
+            std::fs::read(path)?,
             b">read1 sample=alpha\nACGT\n>read2 sample=beta\nTGCA\n"
         );
         Ok(())
@@ -1610,8 +2553,16 @@ mod tests {
     fn paired_passthrough_emits_interleaved_fastq() -> Result<()> {
         let r1 = Cursor::new(b"@r1/1\nAAAA\n+\nIIII\n@r2/1\nCCCC\n+\nJJJJ\n".as_slice());
         let r2 = Cursor::new(b"@r1/2\nTTTT\n+\nKKKK\n@r2/2\nGGGG\n+\nLLLL\n".as_slice());
-        let output = interleaved_output_for_vec(OutputFormat::Fastq);
-        let mut output = output;
+        let temp = tempdir()?;
+        let path = temp.path().join("interleaved.fastq");
+        let mut output = OutputArgs::new(
+            OutputFormat::Fastq,
+            Some(OutputEncoding::Plain),
+            Some(path.clone()),
+            None,
+            None,
+        )
+        .resolve_paired()?;
         let mut parser_r1 = parse_fastx_reader(r1)?;
         let mut parser_r2 = parse_fastx_reader(r2)?;
         loop {
@@ -1637,12 +2588,15 @@ mod tests {
                     )?;
                 }
                 (None, None) => break,
-                _ => bail!("paired FASTQ inputs have different record counts"),
+                _ => {
+                    bail!("paired FASTQ inputs have different record counts");
+                }
             }
         }
 
+        output.finish()?;
         assert_eq!(
-            output.into_inner().into_inner(),
+            std::fs::read(path)?,
             b"@r1/1\nAAAA\n+\nIIII\n@r1/2\nTTTT\n+\nKKKK\n@r2/1\nCCCC\n+\nJJJJ\n@r2/2\nGGGG\n+\nLLLL\n"
         );
         Ok(())
@@ -1676,7 +2630,6 @@ mod tests {
                 right: Box::new(r2),
             },
             output,
-            _layout: PhantomData,
         }
         .run(&config, &ui)
         .expect_err("mismatched paired inputs should fail");
@@ -1943,15 +2896,13 @@ mod tests {
         let local_source = SingleSource::Local {
             input: PathBuf::from("reads.fastq"),
         };
-        let local_admission =
-            RecordAdmission::<SingleEnd>::new(&local_source, AdmissionPolicy::Error);
+        let local_admission = single::Admission::new(&local_source, AdmissionPolicy::Error);
         let local_record =
             RecordView::new(b"read1", b"ACGT", b"I").with_source(local_source.input_source());
         let mut local_observer = RunObserver::new(local_source.input_label());
         local_observer.record_seen(local_record.sequence().len());
 
-        let Err(local_error) =
-            local_admission.admit_record(local_record, None, None, &mut local_observer)
+        let Err(local_error) = local_admission.admit_record(local_record, &mut local_observer)
         else {
             panic!("local length mismatch should fail admission");
         };
@@ -1971,14 +2922,13 @@ mod tests {
         let ena_source = SingleSource::Ena {
             accession: Accession::new("SRR35939766")?,
         };
-        let ena_admission = RecordAdmission::<SingleEnd>::new(&ena_source, AdmissionPolicy::Error);
+        let ena_admission = single::Admission::new(&ena_source, AdmissionPolicy::Error);
         let ena_record =
             RecordView::new(b"read1", b"ACGT", b"I").with_source(ena_source.input_source());
         let mut ena_observer = RunObserver::new(ena_source.input_label());
         ena_observer.record_seen(ena_record.sequence().len());
 
-        let Err(ena_error) = ena_admission.admit_record(ena_record, None, None, &mut ena_observer)
-        else {
+        let Err(ena_error) = ena_admission.admit_record(ena_record, &mut ena_observer) else {
             panic!("ENA length mismatch should fail admission");
         };
         assert!(matches!(
@@ -1997,8 +2947,7 @@ mod tests {
         let local_source = PairedSource::LocalInterleaved {
             input: PathBuf::from("reads.fastq"),
         };
-        let local_admission =
-            RecordAdmission::<PairedEnd>::new(&local_source, AdmissionPolicy::Error);
+        let local_admission = paired::Admission::new(&local_source, AdmissionPolicy::Error);
         let local_left =
             RecordView::new(b"read1/1", b"A", b"I").with_source(local_source.input_source());
         let local_right =
@@ -2022,7 +2971,7 @@ mod tests {
         let ena_source = PairedSource::Ena {
             accession: Accession::new("SRR35939766")?,
         };
-        let ena_admission = RecordAdmission::<PairedEnd>::new(&ena_source, AdmissionPolicy::Error);
+        let ena_admission = paired::Admission::new(&ena_source, AdmissionPolicy::Error);
         let ena_left =
             RecordView::new(b"read1/1", b"A", b"I").with_source(ena_source.input_source());
         let ena_right =
@@ -2119,7 +3068,7 @@ mod tests {
                     input1: PathBuf::from("reads_1.fastq"),
                     input2: PathBuf::from("reads_2.fastq"),
                 };
-                let admission = RecordAdmission::<PairedEnd>::new(&source, policy);
+                let admission = paired::Admission::new(&source, policy);
                 let left = RecordView::new(b"read1/1", b"AAAA", left_quality)
                     .with_source(source.input_source());
                 let right = RecordView::new(b"read1/2", b"TTTT", right_quality)
@@ -2175,7 +3124,7 @@ mod tests {
                 input1: PathBuf::from("reads_1.fastq"),
                 input2: PathBuf::from("reads_2.fastq"),
             };
-            let admission = RecordAdmission::<PairedEnd>::new(&source, policy);
+            let admission = paired::Admission::new(&source, policy);
             let left =
                 RecordView::new(b"read1/1", b"AAAA", b"I").with_source(source.input_source());
             let right =
@@ -2214,10 +3163,12 @@ mod tests {
     #[test]
     fn mixed_duplicate_completion_uses_actual_read_counts() -> Result<()> {
         let mut cli = test_cli();
-        cli.sorting.dedup = true;
+        cli.processing.dedup = true;
         let config = RunConfig::try_from(&cli)?;
         let mut observer = RunObserver::new("mixed".to_owned());
-        config.record_sort_completion(
+        record_sort_completion(
+            config.sorting.is_some(),
+            config.processing.dedup,
             &[ReadSetStats {
                 ingested: 5,
                 ingested_reads: 7,
@@ -2236,7 +3187,7 @@ mod tests {
     #[test]
     fn dedup_boundary_counts_exclude_downstream_single_read_rejections() -> Result<()> {
         let mut cli = test_cli();
-        cli.sorting.dedup = true;
+        cli.processing.dedup = true;
         let config = RunConfig::try_from(&cli)?;
         let mut plan = Plan::new()
             .min_length(1)
@@ -2278,7 +3229,13 @@ mod tests {
         );
         assert_eq!(emitted, [b"AAA".to_vec(), b"CCC".to_vec()]);
         assert_eq!(observer.reads_rejected, 1);
-        config.record_sort_completion(&counts, false, &mut observer)?;
+        record_sort_completion(
+            config.sorting.is_some(),
+            config.processing.dedup,
+            &counts,
+            false,
+            &mut observer,
+        )?;
         assert_eq!(observer.reads_seen, 4);
         assert_eq!(observer.reads_emitted, 2);
         assert_eq!(observer.reads_rejected, 2);
@@ -2300,7 +3257,7 @@ mod tests {
         )
         .resolve_paired()?;
         let mut cli = test_cli();
-        cli.sorting.dedup = true;
+        cli.processing.dedup = true;
         let config = RunConfig::try_from(&cli)?;
         let mut plan = Plan::new()
             .min_length(1)
@@ -2335,7 +3292,13 @@ mod tests {
             }]
         );
         assert_eq!(observer.pairs_rejected, 1);
-        config.record_sort_completion(&counts, true, &mut observer)?;
+        record_sort_completion(
+            config.sorting.is_some(),
+            config.processing.dedup,
+            &counts,
+            true,
+            &mut observer,
+        )?;
         assert_eq!(observer.reads_seen, 8);
         assert_eq!(observer.reads_emitted, 4);
         assert_eq!(observer.reads_rejected, 4);
@@ -2389,8 +3352,8 @@ mod tests {
             writeln!(prefix, "@read-{index}\n{sequence}\n+\n{quality}")?;
         }
         let mut cli = test_cli();
-        cli.passthrough = true;
-        cli.sorting.sort = true;
+        cli.processing.passthrough = true;
+        cli.processing.sort = true;
         cli.sorting.sort_memory_mib = Some(1);
         cli.sorting.sort_temp_dir = Some(spill_dir.clone());
         cli.summary = Some(summary_path.clone());
@@ -2412,7 +3375,6 @@ mod tests {
                 spill_dir: spill_dir.clone(),
             }),
             output,
-            _layout: PhantomData,
         }
         .run(&config, &cli.ui_policy())
         .expect_err("simulated integrity failure must abort");
@@ -2424,6 +3386,130 @@ mod tests {
         assert_eq!(fs::metadata(output_path)?.len(), 0);
         assert!(!summary_path.exists());
         assert_eq!(fs::read_dir(spill_dir)?.count(), 0);
+        Ok(())
+    }
+
+    #[cfg(feature = "server")]
+    #[derive(Clone, Default)]
+    struct UploadBytes(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    #[cfg(feature = "server")]
+    impl io::Write for UploadBytes {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .expect("upload byte fixture mutex must not be poisoned")
+                .extend_from_slice(bytes);
+
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn uploaded_single_reuses_pipeline_and_keeps_partial_counts_on_error() -> Result<()> {
+        let settings = ProcessingSettings {
+            passthrough: true,
+            ..ProcessingSettings::default()
+        };
+        let bytes = UploadBytes::default();
+        let control = RunControl::cancellable();
+        let mut output =
+            OutputStream::http_response(bytes.clone(), OutputSettings::default(), control.clone())
+                .single();
+        let plan = build_plan(&settings, RunLayout::Single, None, None)?;
+        let mut observer = RunObserver::new("upload".to_owned());
+        let input = b"@first\nACGT\n+\nIIII\n@bad\nACGT\n+\nII\n";
+
+        let error = Run::new(plan, &settings, &control, RunLayout::Single)
+            .process_uploaded(Box::new(Cursor::new(input)), &mut observer, &mut output)
+            .expect_err("late malformed record must fail");
+
+        drop(output);
+
+        assert!(matches!(error, RunError::MalformedInput(_)));
+        assert_eq!(observer.reads_emitted, 1);
+        assert!(observer.reads_seen >= 1);
+        assert!(control.check().is_err());
+        assert_eq!(
+            bytes
+                .0
+                .lock()
+                .expect("upload byte fixture mutex must not be poisoned")
+                .as_slice(),
+            b"@first\nACGT\n+\nIIII\n"
+        );
+
+        Ok(())
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn uploaded_paired_reuses_pipeline_and_counts_output() -> Result<()> {
+        let settings = ProcessingSettings {
+            passthrough: true,
+            ..ProcessingSettings::default()
+        };
+        let bytes = UploadBytes::default();
+        let control = RunControl::cancellable();
+        let mut output =
+            OutputStream::http_response(bytes.clone(), OutputSettings::default(), control.clone())
+                .interleaved();
+        let plan = build_plan(&settings, RunLayout::Paired, None, None)?;
+        let mut observer = RunObserver::new("upload".to_owned());
+        let input = b"@pair/1\nACGT\n+\nIIII\n@pair/2\nTGCA\n+\nIIII\n";
+
+        Run::new(plan, &settings, &control, RunLayout::Paired).process_uploaded(
+            Box::new(Cursor::new(input)),
+            &mut observer,
+            &mut output,
+        )?;
+        output.finish()?;
+
+        assert_eq!(observer.reads_seen, 2);
+        assert_eq!(observer.reads_emitted, 2);
+        assert_eq!(observer.pairs_emitted, 1);
+        assert_eq!(
+            bytes
+                .0
+                .lock()
+                .expect("upload byte fixture mutex must not be poisoned")
+                .as_slice(),
+            &input[..]
+        );
+
+        Ok(())
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn uploaded_run_cancels_on_unwind() -> Result<()> {
+        let settings = ProcessingSettings {
+            passthrough: true,
+            ..ProcessingSettings::default()
+        };
+        let control = RunControl::cancellable();
+        let plan = build_plan(&settings, RunLayout::Single, None, None)?;
+        let mut observer = RunObserver::new("upload".to_owned());
+        let mut output = |_: &ExecutionOutcome<'_>,
+                          _: &mut RunObserver|
+         -> crate::error::Result<()> { panic!("output panic") };
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Run::new(plan, &settings, &control, RunLayout::Single).process_uploaded(
+                Box::new(Cursor::new(b"@r\nACGT\n+\nIIII\n")),
+                &mut observer,
+                &mut output,
+            )
+        }));
+
+        assert!(result.is_err());
+        assert!(control.check().is_err());
+
         Ok(())
     }
 

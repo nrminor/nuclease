@@ -564,7 +564,7 @@ fn shared_index_settings_reject_values_outside_u8_at_argument_parsing() {
                 Some(2),
                 "{setting}={invalid}: {output:?}"
             );
-            assert!(output.stdout.is_empty());
+            assert_eq!(output.stdout, b"");
         }
     }
 }

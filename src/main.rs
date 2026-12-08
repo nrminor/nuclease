@@ -12,6 +12,8 @@ use std::{
 
 mod adapter;
 mod cli;
+mod config;
+mod control;
 mod ena;
 mod error;
 mod filter;
@@ -26,6 +28,8 @@ mod property_tests;
 mod quality;
 mod record;
 mod report;
+#[cfg(feature = "server")]
+mod server;
 mod sort;
 
 use clap::Parser;
@@ -38,12 +42,27 @@ fn main() -> ExitCode {
     }
 
     let cli = cli::Cli::parse();
+
+    #[cfg(feature = "server")]
+    if let Some(cli::Command::Server(args)) = &cli.command {
+        return match server::run(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                let report = color_eyre::Report::new(error);
+                stderr_best_effort(format_args!("{report:?}"));
+
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     match pipeline::run(&cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let exit_code = error.exit_code();
             let report = color_eyre::Report::new(error);
             stderr_best_effort(format_args!("{report:?}"));
+
             exit_code
         }
     }

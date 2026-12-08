@@ -26,6 +26,14 @@ pub trait SequenceRecordRef {
 /// Upstream source information attached to one borrowed record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InputSource<'a> {
+    /// Record from a single-end HTTP upload.
+    #[cfg(feature = "server")]
+    UploadedSingle,
+
+    /// Record from an interleaved paired HTTP upload.
+    #[cfg(feature = "server")]
+    UploadedInterleavedPaired,
+
     /// Record streamed directly from ENA.
     Ena { accession: &'a str },
     /// Record loaded from one local FASTQ file.
@@ -389,6 +397,10 @@ impl<'a> RecordView<'a> {
 
     pub(crate) fn source_display(&self) -> String {
         match self.source() {
+            #[cfg(feature = "server")]
+            Some(InputSource::UploadedSingle | InputSource::UploadedInterleavedPaired) => {
+                "upload".to_owned()
+            }
             Some(InputSource::Ena { accession }) => format!("ena:{accession}"),
             Some(InputSource::LocalSingle { input }) => format!("local:{}", input.display()),
             Some(InputSource::LocalInterleavedPaired { input }) => {

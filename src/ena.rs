@@ -345,7 +345,10 @@ fn parse_md5_bytes(accession: &Accession, value: &str) -> Result<[u8; 16]> {
         ));
     }
     let mut digest = [0_u8; 16];
-    for (output, pair) in digest.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+    for (output, pair) in digest
+        .iter_mut()
+        .zip(value.as_bytes().as_chunks::<2>().0.iter())
+    {
         let pair = std::str::from_utf8(pair).expect("validated ASCII MD5 bytes must be UTF-8");
         *output = u8::from_str_radix(pair, 16).map_err(|source| {
             indeterminate_metadata_error(
@@ -1302,7 +1305,9 @@ mod tests {
                     ));
                 }
                 (None, None) => return Ok(pairs),
-                _ => bail!("paired FASTQ fixtures contained different record counts"),
+                _ => {
+                    bail!("paired FASTQ fixtures contained different record counts");
+                }
             }
         }
     }

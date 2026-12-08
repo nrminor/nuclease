@@ -3,6 +3,7 @@
 use bumpalo::Bump;
 
 use crate::{
+    control::RunControl,
     error::{InternalError, Result},
     observer::RunObserver,
     record::{RecordPair, RecordView},
@@ -260,8 +261,13 @@ pub(crate) trait ReadSetTransform: Send + 'static {
     fn code(&self) -> &'static str;
     /// Consume a borrowed input, owning any data retained after this call.
     fn ingest(&mut self, unit: ActiveUnit<'_>, downstream: &mut dyn ActiveUnitSink) -> Result<()>;
-    /// Finish at verified EOF. On failure the remaining workers are dropped, not finished.
-    fn finish(self: Box<Self>, downstream: &mut dyn ActiveUnitSink) -> Result<()>;
+    /// Finish at verified EOF, checking control at cooperative deferred-work boundaries.
+    /// On failure the remaining workers are dropped, not finished.
+    fn finish(
+        self: Box<Self>,
+        downstream: &mut dyn ActiveUnitSink,
+        control: &RunControl,
+    ) -> Result<()>;
 }
 
 enum LogicalPlanItem {
@@ -601,6 +607,7 @@ pub(crate) struct ExecutablePlan {
     arena: TransformArena,
     policy: OrphanPolicy,
     failed: bool,
+    control: RunControl,
     boundary: Option<Box<ReadSetStage>>,
 }
 
@@ -617,8 +624,26 @@ impl ExecutablePlan {
             arena: TransformArena::new(),
             policy,
             failed: false,
+            control: RunControl::default(),
             boundary: None,
         }
+    }
+
+    /// Install one shared cancellation control across every downstream continuation.
+    pub(crate) fn with_control(mut self, control: &RunControl) -> Self {
+        let mut tail = &mut self;
+
+        loop {
+            tail.control = control.clone();
+
+            let Some(stage) = &mut tail.boundary else {
+                break;
+            };
+
+            tail = &mut stage.downstream;
+        }
+
+        self
     }
 
     fn prepare_group(&mut self, definitions: &[LogicalPlanItem]) -> Result<&mut Self> {
@@ -669,6 +694,8 @@ impl Execute for ExecutablePlan {
     ) -> Result<()> {
         self.ensure_healthy()?;
         self.failed = true; // Every early error or unwind leaves execution poisoned.
+        self.control.check()?;
+
         self.arena.reset();
         let mut context = StepContext {
             arena: &self.arena,
@@ -678,15 +705,21 @@ impl Execute for ExecutablePlan {
         };
         let mut unit = unit;
         for step in &mut self.steps {
+            self.control.check()?;
+
             match step.apply(unit, &mut context)? {
                 StepOutcome::Continue(next) => unit = next,
                 StepOutcome::Stop(outcome) => {
+                    self.control.check()?;
                     output.write_outcome(&outcome, context.observer)?;
                     self.failed = false;
                     return Ok(());
                 }
             }
         }
+
+        self.control.check()?;
+
         if let Some(stage) = &mut self.boundary {
             let mut sink = ReadSetOutput {
                 downstream: &mut stage.downstream,
@@ -700,6 +733,8 @@ impl Execute for ExecutablePlan {
                 ActiveUnit::Pair(_) => 2,
             };
             stage.worker.ingest(unit, &mut sink)?;
+            self.control.check()?;
+
             let overflow = || InternalError::PlanInvariant {
                 detail: format!(
                     "read-set transform `{}` ingestion count overflow",
@@ -734,6 +769,8 @@ impl Execute for ExecutablePlan {
         loop {
             self.ensure_healthy()?;
             self.failed = true;
+            self.control.check()?;
+
             let Some(boundary) = self.boundary.take() else {
                 return Ok(counts);
             };
@@ -749,7 +786,9 @@ impl Execute for ExecutablePlan {
                 observer,
                 output,
             };
-            worker.finish(&mut sink)?;
+            worker.finish(&mut sink, &self.control)?;
+            self.control.check()?;
+
             counts.push(stats);
             self = downstream;
         }
@@ -793,6 +832,7 @@ impl Drop for ExecutablePlan {
 
 #[cfg(test)]
 mod tests {
+    use super::RunControl;
     use super::{
         ActiveUnitSink, BuildPlan, ExecutablePlan, Execute, ExecutionOutcome, FilterStep,
         OrphanPolicy, PairRelation, Plan, PrepareExecutionStep, ReadFilter, ReadSetTransform,
@@ -923,7 +963,11 @@ mod tests {
         ) -> crate::error::Result<()> {
             Ok(())
         }
-        fn finish(self: Box<Self>, _output: &mut dyn ActiveUnitSink) -> crate::error::Result<()> {
+        fn finish(
+            self: Box<Self>,
+            _output: &mut dyn ActiveUnitSink,
+            _control: &RunControl,
+        ) -> crate::error::Result<()> {
             Ok(())
         }
     }
@@ -967,7 +1011,11 @@ mod tests {
         ) -> crate::error::Result<()> {
             Ok(())
         }
-        fn finish(self: Box<Self>, _output: &mut dyn ActiveUnitSink) -> crate::error::Result<()> {
+        fn finish(
+            self: Box<Self>,
+            _output: &mut dyn ActiveUnitSink,
+            _control: &RunControl,
+        ) -> crate::error::Result<()> {
             Ok(())
         }
     }
@@ -1789,7 +1837,11 @@ mod tests {
                 sink.emit_unit(unit)
             }
         }
-        fn finish(self: Box<Self>, sink: &mut dyn ActiveUnitSink) -> crate::error::Result<()> {
+        fn finish(
+            self: Box<Self>,
+            sink: &mut dyn ActiveUnitSink,
+            _control: &RunControl,
+        ) -> crate::error::Result<()> {
             self.finishes.fetch_add(1, Ordering::SeqCst);
             for sequence in &self.held {
                 let quality = vec![b'I'; sequence.len()];
@@ -1980,7 +2032,11 @@ mod tests {
         ) -> crate::error::Result<()> {
             Ok(())
         }
-        fn finish(self: Box<Self>, _: &mut dyn ActiveUnitSink) -> crate::error::Result<()> {
+        fn finish(
+            self: Box<Self>,
+            _: &mut dyn ActiveUnitSink,
+            _control: &RunControl,
+        ) -> crate::error::Result<()> {
             Err(InternalError::PlanInvariant {
                 detail: "finish failure".to_owned(),
             }
@@ -2039,7 +2095,11 @@ mod tests {
         ) -> crate::error::Result<()> {
             sink.emit_unit(unit)
         }
-        fn finish(self: Box<Self>, _: &mut dyn ActiveUnitSink) -> crate::error::Result<()> {
+        fn finish(
+            self: Box<Self>,
+            _: &mut dyn ActiveUnitSink,
+            _control: &RunControl,
+        ) -> crate::error::Result<()> {
             Ok(())
         }
     }
@@ -2206,7 +2266,11 @@ mod tests {
             if fail {
                 assert!(plan.build().is_err());
             } else {
-                drop(plan.build().expect("prepare"));
+                drop(
+                    plan.build()
+                        .expect("prepare")
+                        .with_control(&RunControl::default()),
+                );
             }
             assert_eq!(drops.load(Ordering::SeqCst), N + usize::from(fail));
         }
@@ -2230,7 +2294,11 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
             sink.emit_unit(unit)
         }
-        fn finish(self: Box<Self>, _: &mut dyn ActiveUnitSink) -> crate::error::Result<()> {
+        fn finish(
+            self: Box<Self>,
+            _: &mut dyn ActiveUnitSink,
+            _control: &RunControl,
+        ) -> crate::error::Result<()> {
             Ok(())
         }
     }
@@ -2339,7 +2407,11 @@ mod tests {
             }
             .into())
         }
-        fn finish(self: Box<Self>, _: &mut dyn ActiveUnitSink) -> crate::error::Result<()> {
+        fn finish(
+            self: Box<Self>,
+            _: &mut dyn ActiveUnitSink,
+            _control: &RunControl,
+        ) -> crate::error::Result<()> {
             panic!("failed worker must not finish")
         }
     }
@@ -2510,5 +2582,200 @@ mod tests {
         assert!(plan.build().is_err());
         assert_eq!(*order.lock().expect("lock"), [0, 1, 2]);
         assert_eq!(drops.load(Ordering::SeqCst), 3);
+    }
+
+    struct CancelStep {
+        control: RunControl,
+        fail: bool,
+    }
+
+    impl PrepareExecutionStep for CancelStep {
+        fn prepare(&self) -> crate::error::Result<Box<dyn super::ExecutionStep>> {
+            Ok(Box::new(Self {
+                control: self.control.clone(),
+                fail: self.fail,
+            }))
+        }
+    }
+
+    impl super::ExecutionStep for CancelStep {
+        fn apply<'a>(
+            &mut self,
+            unit: super::ActiveUnit<'a>,
+            _: &mut super::StepContext<'a, '_>,
+        ) -> crate::error::Result<super::StepOutcome<'a>> {
+            self.control.cancel();
+
+            if self.fail {
+                return Err(InternalError::PlanInvariant {
+                    detail: "first step failure".to_owned(),
+                }
+                .into());
+            }
+
+            Ok(super::StepOutcome::Continue(unit))
+        }
+    }
+
+    #[test]
+    fn precancelled_execution_is_poisoned_and_never_finishes_workers() {
+        let control = RunControl::cancellable();
+        let finishes = Arc::new(AtomicUsize::new(0));
+        let mut plan = Plan::new()
+            .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
+            .build()
+            .expect("prepare")
+            .with_control(&control);
+        let mut observer = RunObserver::new("cancel".to_owned());
+        let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+            panic!("cancelled execution must not emit")
+        };
+
+        control.cancel();
+
+        assert!(matches!(
+            plan.execute(
+                super::ActiveUnit::Single(record(b"ACGT")),
+                &mut observer,
+                &mut output
+            ),
+            Err(RunError::Cancelled)
+        ));
+
+        assert!(matches!(
+            plan.finish(&mut observer, &mut output),
+            Err(RunError::Internal(InternalError::PlanInvariant { detail }))
+                if detail == "execution already failed"
+        ));
+        assert_eq!(finishes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn precancelled_finish_drops_deferred_workers_without_finishing() {
+        let control = RunControl::cancellable();
+        let finishes = Arc::new(AtomicUsize::new(0));
+        let plan = Plan::new()
+            .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
+            .build()
+            .expect("prepare")
+            .with_control(&control);
+        let mut observer = RunObserver::new("cancel".to_owned());
+        let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
+
+        control.cancel();
+
+        assert!(matches!(
+            plan.finish(&mut observer, &mut output),
+            Err(RunError::Cancelled)
+        ));
+        assert_eq!(finishes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn cancellation_between_steps_stops_work_but_preserves_a_step_failure() {
+        for fail in [false, true] {
+            let control = RunControl::cancellable();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut plan = Plan::new()
+                .step(CancelStep {
+                    control: control.clone(),
+                    fail,
+                })
+                .step(FailingIngest(Arc::clone(&calls)))
+                .build()
+                .expect("prepare")
+                .with_control(&control);
+            let mut observer = RunObserver::new("cancel".to_owned());
+            let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+                panic!("cancelled execution must not emit")
+            };
+
+            let error = plan
+                .execute(
+                    super::ActiveUnit::Single(record(b"ACGT")),
+                    &mut observer,
+                    &mut output,
+                )
+                .expect_err("cancel or first failure");
+
+            if fail {
+                assert!(matches!(error,
+                    RunError::Internal(InternalError::PlanInvariant { detail })
+                        if detail == "first step failure"
+                ));
+            } else {
+                assert!(matches!(error, RunError::Cancelled));
+            }
+
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn deferred_downstream_chain_observes_the_installed_control() {
+        let control = RunControl::cancellable();
+        let finishes = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut plan = Plan::new()
+            .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
+            .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
+            .step(CancelStep {
+                control: control.clone(),
+                fail: false,
+            })
+            .step(FailingIngest(Arc::clone(&calls)))
+            .build()
+            .expect("prepare")
+            .with_control(&control);
+        let mut observer = RunObserver::new("cancel".to_owned());
+        let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+            panic!("cancelled downstream must not emit")
+        };
+
+        plan.execute(
+            super::ActiveUnit::Single(record(b"ACGT")),
+            &mut observer,
+            &mut output,
+        )
+        .expect("deferred input");
+
+        assert!(matches!(
+            plan.finish(&mut observer, &mut output),
+            Err(RunError::Cancelled)
+        ));
+        assert_eq!(finishes.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn sink_failure_wins_over_cancellation_during_deferred_output() {
+        let control = RunControl::cancellable();
+        let finishes = Arc::new(AtomicUsize::new(0));
+        let mut plan = Plan::new()
+            .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
+            .build()
+            .expect("prepare")
+            .with_control(&control);
+        let mut observer = RunObserver::new("cancel".to_owned());
+        let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+            control.cancel();
+            Err(InternalError::PlanInvariant {
+                detail: "first sink failure".to_owned(),
+            }
+            .into())
+        };
+
+        plan.execute(
+            super::ActiveUnit::Single(record(b"ACGT")),
+            &mut observer,
+            &mut output,
+        )
+        .expect("deferred input");
+
+        assert!(matches!(plan.finish(&mut observer, &mut output),
+            Err(RunError::Internal(InternalError::PlanInvariant { detail }))
+                if detail == "first sink failure"
+        ));
+        assert_eq!(finishes.load(Ordering::SeqCst), 1);
     }
 }

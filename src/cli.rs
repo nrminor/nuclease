@@ -1,15 +1,14 @@
 //! Command-line interface and ingress selection types.
 
 use std::{
-    fmt,
     io::{self, IsTerminal},
     path::PathBuf,
 };
 
 use clap::{
-    ArgAction, ArgGroup, Args, Parser, ValueEnum,
+    ArgAction, ArgGroup, Args, Parser,
     builder::{
-        RangedU64ValueParser, Styles,
+        Styles,
         styling::{AnsiColor, Effects},
     },
 };
@@ -17,13 +16,11 @@ use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
 
 use crate::{
-    adapter::AdapterPreset,
+    config::ProcessingSettings,
     ena::Accession,
     error::{InternalError, Result},
-    filter::minimizer::SelectionPolicy,
     output::{OutputArgs, OutputEncoding, OutputFormat},
     progress::ProgressMode,
-    quality::QualityBinCount,
 };
 
 pub const INFO: &str = r"
@@ -67,6 +64,14 @@ pub const STYLES: Styles = Styles::styled()
     .valid(AnsiColor::Green.on_default().effects(Effects::BOLD))
     .invalid(AnsiColor::Yellow.on_default().effects(Effects::BOLD));
 
+/// Optional commands available in a server-enabled build.
+#[cfg(feature = "server")]
+#[derive(Clone, Debug, clap::Subcommand)]
+pub(crate) enum Command {
+    /// Serve uploaded FASTQ over HTTP; authentication and TLS belong at the reverse proxy.
+    Server(crate::server::ServerArgs),
+}
+
 /// Rendering and logging policy derived from `-v`/`-q` flags and terminal capabilities.
 pub(crate) struct UiPolicy {
     /// Maximum tracing level to emit, or `None` when tracing should stay disabled.
@@ -75,40 +80,6 @@ pub(crate) struct UiPolicy {
     pub show_summary: bool,
     /// Progress rendering mode to use during long-running work.
     pub progress_mode: ProgressMode,
-}
-
-/// Policy for handling record-admission failures.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-pub enum AdmissionPolicy {
-    /// Fail immediately when a record fails admission checks.
-    Error,
-    /// Report and skip the current record when recovery is safe.
-    Skip,
-}
-
-impl ValueEnum for SelectionPolicy {
-    fn value_variants<'a>() -> &'a [Self] {
-        &[Self::DepletionVeto, Self::EnrichmentRescue]
-    }
-
-    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
-        Some(match self {
-            Self::DepletionVeto => clap::builder::PossibleValue::new("depletion-veto")
-                .help("Require enrichment and reject depletion"),
-            Self::EnrichmentRescue => clap::builder::PossibleValue::new("enrichment-rescue")
-                .help("Keep enrichment hits or reads without depletion hits"),
-        })
-    }
-}
-
-impl fmt::Display for AdmissionPolicy {
-    /// Format the policy as its stable machine-readable token.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Error => "error",
-            Self::Skip => "skip",
-        })
-    }
 }
 
 /// Top-level CLI arguments for `nuclease`.
@@ -128,22 +99,22 @@ impl fmt::Display for AdmissionPolicy {
         .args(["ena", "input", "in1"])
 ))]
 #[command(group(ArgGroup::new("set_operations").multiple(true).args(["sort", "dedup"]))) ]
+#[cfg_attr(
+    feature = "server",
+    command(subcommand_negates_reqs = true, args_conflicts_with_subcommands = true)
+)]
 pub struct Cli {
+    /// Run an optional service instead of ordinary command-line processing.
+    #[cfg(feature = "server")]
+    #[command(subcommand)]
+    pub(crate) command: Option<Command>,
+
     /// Enrichment source: a Deacon index or FASTA/FASTQ reference (optionally compressed).
     #[arg(long, conflicts_with = "passthrough", help_heading = "Selection")]
     pub enrich_index: Option<PathBuf>,
     /// Depletion source: a Deacon index or FASTA/FASTQ reference (optionally compressed).
     #[arg(long, conflicts_with = "passthrough", help_heading = "Selection")]
     pub deplete_index: Option<PathBuf>,
-    /// Minimum distinct enrichment hits (default 2).
-    #[arg(long, requires = "enrich_index", value_parser = RangedU64ValueParser::<usize>::new().range(1..), help_heading = "Selection")]
-    pub enrich_min_hits: Option<usize>,
-    /// Minimum distinct depletion hits (default 2).
-    #[arg(long, requires = "deplete_index", value_parser = RangedU64ValueParser::<usize>::new().range(1..), help_heading = "Selection")]
-    pub deplete_min_hits: Option<usize>,
-    /// Combination policy when both indexes are present.
-    #[arg(long, value_enum, requires_all = ["enrich_index", "deplete_index"], help_heading = "Selection")]
-    pub selection_policy: Option<SelectionPolicy>,
     /// K-mer length for reference construction (default 31; prebuilt indexes keep their settings).
     #[arg(long, help_heading = "Index construction")]
     pub index_kmer_length: Option<u8>,
@@ -226,133 +197,13 @@ and verifies files that are read to completion. Use -v to show reconnects."
     )]
     pub in2: Option<PathBuf>,
 
-    /// Minimum post-trim read length.
-    #[arg(
-        long,
-        default_value_t = 50,
-        help_heading = "Preprocessing",
-        help = "Minimum read length after trimming"
-    )]
-    pub min_length: usize,
+    /// Scientific processing settings.
+    #[command(flatten)]
+    pub processing: ProcessingSettings,
 
-    /// Maximum number of ambiguous `N` bases allowed per record.
-    #[arg(
-        long,
-        default_value_t = 4,
-        help_heading = "Preprocessing",
-        help = "Maximum number of Ns allowed per read"
-    )]
-    pub max_ns: usize,
-
-    /// Minimum mean Phred quality allowed per record.
-    #[arg(
-        long,
-        default_value_t = 20.0,
-        help_heading = "Preprocessing",
-        help = "Minimum mean Phred quality after trimming"
-    )]
-    pub min_mean_q: f64,
-
-    /// Minimum post-transform Shannon entropy allowed per record.
-    #[arg(
-        long,
-        default_value_t = 0.0,
-        help_heading = "Preprocessing",
-        help = "Minimum Shannon entropy of A/C/G/T composition; 0 disables",
-        long_help = "Reject reads below the minimum Shannon entropy of their A/C/G/T frequencies. Scores are 0 for a homopolymer, 1 for the diversity of two equally frequent bases, and 2 for balanced A/C/G/T. Values around 0.7-1.0 target strongly composition-biased reads. Base order and non-ACGT symbols are ignored."
-    )]
-    pub min_entropy: f64,
-
-    /// 3' quality trimming cutoff in Phred units.
-    #[arg(
-        long = "trim-min-q",
-        default_value_t = 20,
-        help_heading = "Preprocessing",
-        help = "3' quality trimming cutoff in Phred units"
-    )]
-    pub trim_min_q: u8,
-
-    /// Lossily bin FASTQ quality scores after quality-sensitive preprocessing.
-    #[arg(
-        long = "bin-qualities",
-        num_args = 0..=1,
-        default_missing_value = "5",
-        value_parser = clap::value_parser!(QualityBinCount),
-        help_heading = "Preprocessing",
-        help = "Lossily bin Phred+33 quality scores; defaults to 5 bins when no value is supplied"
-    )]
-    pub bin_qualities: Option<QualityBinCount>,
-
-    /// Adapter trimming preset to apply.
-    #[arg(
-        long,
-        value_enum,
-        default_value_t = AdapterPreset::None,
-        help_heading = "Preprocessing",
-        help = "Curated adapter preset to trim; defaults to no adapter trimming"
-    )]
-    pub adapter_preset: AdapterPreset,
-
-    /// Attempt to merge paired-end reads before per-record filters.
-    #[arg(
-        long,
-        conflicts_with_all = ["passthrough", "out1", "out2"],
-        help_heading = "Preprocessing",
-        help = "Attempt to merge paired-end reads before trimming and filtering; requires paired input and single-stream output"
-    )]
-    pub merge_pairs: bool,
-
-    /// Emit validated reads without running preprocessing filters or transforms.
-    #[arg(
-        short = 'p',
-        long,
-        action = ArgAction::SetTrue,
-        help_heading = "Preprocessing",
-        help = "Emit validated input reads without running preprocessing filters or transforms"
-    )]
-    pub passthrough: bool,
-
-    /// Whole-read-set sorting and resource controls.
+    /// Whole-read-set sorting resource controls.
     #[command(flatten)]
     pub sorting: SortArgs,
-
-    /// Minimum overlap length required before paired reads can merge.
-    #[arg(
-        long,
-        default_value_t = 10,
-        help_heading = "Preprocessing",
-        help = "Minimum overlap length required before paired reads can merge"
-    )]
-    pub merge_min_overlap: usize,
-
-    /// Maximum mismatch fraction allowed in candidate paired-read overlaps.
-    #[arg(
-        long,
-        default_value_t = 0.2,
-        help_heading = "Preprocessing",
-        help = "Maximum mismatch fraction allowed in candidate paired-read overlaps"
-    )]
-    pub merge_max_mismatch_rate: f32,
-
-    /// Minimum Phred-quality gap required before overlap correction rewrites disagreeing bases.
-    #[arg(
-        long,
-        default_value_t = 0,
-        help_heading = "Preprocessing",
-        help = "Minimum Phred-quality gap required before overlap correction rewrites disagreeing bases"
-    )]
-    pub merge_min_correction_delta_q: u8,
-
-    /// How to handle records that fail admission checks, e.g., that sequence length and quality
-    /// length match.
-    #[arg(
-        long = "on-invalid-input",
-        value_enum,
-        default_value_t = AdmissionPolicy::Error,
-        help_heading = "Preprocessing",
-        help = "Error or skip when a single read or a pair fails input validation"
-    )]
-    pub on_invalid_input: AdmissionPolicy,
 
     /// Output record format.
     #[arg(
@@ -437,25 +288,9 @@ and verifies files that are read to completion. Use -v to show reconnects."
     pub quiet: u8,
 }
 
-/// Explicit whole-read-set operations and their resource overrides.
+/// Resource overrides for explicitly requested whole-read-set operations.
 #[derive(Clone, Debug, Default, Args)]
 pub struct SortArgs {
-    /// Sort sequences after preprocessing without removing duplicates.
-    #[arg(
-        long,
-        help_heading = "Sorting",
-        long_help = "Sort post-preprocessing reads using Spillover's accelerated sequence order, keeping complete pairs together. Preserves duplicates. This is not a read-name, coordinate, or raw-byte lexicographic sort. With --passthrough, skip ordinary preprocessing but still sort."
-    )]
-    pub sort: bool,
-
-    /// Sort and remove exact-sequence duplicates, retaining the first sorted representative.
-    #[arg(
-        long,
-        help_heading = "Sorting",
-        long_help = "Sort and remove exact sequence-byte duplicates after preprocessing. Pair identity uses the ordered R1 and R2 sequences. Names and qualities do not define duplicates. Retains the first sorted complete representative, not necessarily the first input or highest quality. Implies sorting; combining with --sort adds no extra pass. With --passthrough, skip ordinary preprocessing but still deduplicate."
-    )]
-    pub dedup: bool,
-
     /// Modeled sorting memory budget in MiB (default 1024), not a process-RSS cap.
     #[arg(long, requires = "set_operations", value_parser = parse_sort_memory_mib,
         help_heading = "Sorting", value_name = "MIB")]
@@ -598,9 +433,9 @@ mod tests {
     use color_eyre::Result;
     use tracing::level_filters::LevelFilter;
 
-    use super::{AdmissionPolicy, Cli, Ingress, UiPolicy};
+    use super::{Cli, Ingress, UiPolicy};
     use crate::{
-        adapter::AdapterPreset,
+        config::ProcessingSettings,
         ena::Accession,
         output::{OutputEncoding, OutputFormat},
         progress::ProgressMode,
@@ -608,34 +443,22 @@ mod tests {
 
     fn base_cli() -> Cli {
         Cli {
+            #[cfg(feature = "server")]
+            command: None,
+
             index_kmer_length: None,
             index_window_size: None,
             save_enrich_index: None,
             save_deplete_index: None,
             enrich_index: None,
             deplete_index: None,
-            enrich_min_hits: None,
-            deplete_min_hits: None,
-            selection_policy: None,
             ena: None,
             input: Some(PathBuf::from("reads.fastq.gz")),
             paired: false,
             in1: None,
             in2: None,
-            min_length: 50,
-            max_ns: 4,
-            min_mean_q: 20.0,
-            min_entropy: 0.0,
-            trim_min_q: 20,
-            bin_qualities: None,
-            adapter_preset: AdapterPreset::None,
-            merge_pairs: false,
-            passthrough: false,
+            processing: ProcessingSettings::default(),
             sorting: super::SortArgs::default(),
-            merge_min_overlap: 10,
-            merge_max_mismatch_rate: 0.2,
-            merge_min_correction_delta_q: 0,
-            on_invalid_input: AdmissionPolicy::Error,
             output_format: OutputFormat::Fastq,
             output_encoding: None,
             out: None,
@@ -663,11 +486,44 @@ mod tests {
         assert_eq!(cli.progress_every, 1_234);
     }
 
+    #[cfg(feature = "server")]
+    #[test]
+    fn server_command_does_not_require_processing_input() {
+        let cli = Cli::try_parse_from(["nuclease", "server", "--listen", "127.0.0.1:9000"])
+            .expect("server arguments without read inputs");
+
+        let Some(super::Command::Server(args)) = cli.command else {
+            panic!("server command was not selected");
+        };
+
+        assert_eq!(args.listen.map(|address| address.port()), Some(9000));
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn server_command_does_not_silently_ignore_processing_flags() {
+        for arguments in [
+            vec!["nuclease", "--in", "reads.fastq", "server"],
+            vec!["nuclease", "--min-length", "100", "server"],
+            vec!["nuclease", "server", "--in", "reads.fastq"],
+        ] {
+            assert!(Cli::try_parse_from(arguments).is_err());
+        }
+
+        assert!(Cli::try_parse_from(["nuclease", "--min-length", "100"]).is_err());
+    }
+
+    #[cfg(not(feature = "server"))]
+    #[test]
+    fn cli_only_build_has_no_server_command() {
+        assert!(Cli::try_parse_from(["nuclease", "server"]).is_err());
+    }
+
     #[test]
     fn sorting_flags_are_explicit_and_resource_overrides_require_them() {
         let ordinary = Cli::try_parse_from(["nuclease", "--in", "reads.fastq"])
             .expect("ordinary invocation parses");
-        assert!(!ordinary.sorting.sort && !ordinary.sorting.dedup);
+        assert!(!ordinary.processing.sort && !ordinary.processing.dedup);
         assert_eq!(ordinary.sorting.sort_memory_mib, None);
 
         for flag in ["--sort", "--dedup"] {
@@ -750,34 +606,22 @@ mod tests {
     #[test]
     fn ingress_returns_ena_variant_for_accession_input() -> Result<()> {
         let cli = Cli {
+            #[cfg(feature = "server")]
+            command: None,
+
             index_kmer_length: None,
             index_window_size: None,
             save_enrich_index: None,
             save_deplete_index: None,
             enrich_index: None,
             deplete_index: None,
-            enrich_min_hits: None,
-            deplete_min_hits: None,
-            selection_policy: None,
             ena: Some(Accession::new("SRR35939766")?),
             input: None,
             paired: false,
             in1: None,
             in2: None,
-            min_length: 50,
-            max_ns: 4,
-            min_mean_q: 20.0,
-            trim_min_q: 20,
-            min_entropy: 0.0,
-            bin_qualities: None,
-            adapter_preset: AdapterPreset::None,
-            merge_pairs: false,
-            passthrough: false,
+            processing: ProcessingSettings::default(),
             sorting: super::SortArgs::default(),
-            merge_min_overlap: 10,
-            merge_max_mismatch_rate: 0.2,
-            merge_min_correction_delta_q: 0,
-            on_invalid_input: AdmissionPolicy::Error,
             output_format: OutputFormat::Fastq,
             output_encoding: Some(OutputEncoding::Plain),
             out: None,
@@ -798,34 +642,22 @@ mod tests {
     #[test]
     fn ingress_returns_local_paired_variant_when_both_fastqs_are_present() -> Result<()> {
         let cli = Cli {
+            #[cfg(feature = "server")]
+            command: None,
+
             index_kmer_length: None,
             index_window_size: None,
             save_enrich_index: None,
             save_deplete_index: None,
             enrich_index: None,
             deplete_index: None,
-            enrich_min_hits: None,
-            deplete_min_hits: None,
-            selection_policy: None,
             ena: None,
             input: None,
             paired: false,
             in1: Some(PathBuf::from("reads_1.fastq.gz")),
             in2: Some(PathBuf::from("reads_2.fastq.gz")),
-            min_length: 50,
-            max_ns: 4,
-            min_mean_q: 20.0,
-            trim_min_q: 20,
-            min_entropy: 0.0,
-            bin_qualities: None,
-            adapter_preset: AdapterPreset::None,
-            merge_pairs: false,
-            passthrough: false,
+            processing: ProcessingSettings::default(),
             sorting: super::SortArgs::default(),
-            merge_min_overlap: 10,
-            merge_max_mismatch_rate: 0.2,
-            merge_min_correction_delta_q: 0,
-            on_invalid_input: AdmissionPolicy::Error,
             output_format: OutputFormat::Fastq,
             output_encoding: Some(OutputEncoding::Plain),
             out: None,

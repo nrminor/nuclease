@@ -25,6 +25,9 @@ pub(crate) type Result<T> = std::result::Result<T, RunError>;
 /// Physical origin used to classify an input failure without carrying parser policy.
 #[derive(Clone, Copy)]
 pub(crate) enum InputOrigin<'source> {
+    #[cfg(feature = "server")]
+    Uploaded,
+
     Ena(&'source Accession),
     Local(&'source Path),
 }
@@ -105,6 +108,16 @@ pub(crate) mod constructors {
                 invalid_pairs: observer.invalid_pairs,
             }
             .into(),
+            #[cfg(feature = "server")]
+            InputOrigin::Uploaded => MalformedInputError::MissingQuality {
+                source_label,
+                mate,
+                reads_seen: observer.reads_seen,
+                pairs_seen: observer.pairs_seen,
+                invalid_reads: observer.invalid_reads,
+                invalid_pairs: observer.invalid_pairs,
+            }
+            .into(),
         }
     }
 
@@ -172,6 +185,23 @@ pub(crate) mod constructors {
         source: ParseError,
     ) -> RunError {
         match origin {
+            #[cfg(feature = "server")]
+            InputOrigin::Uploaded if source.kind == ParseErrorKind::Io => {
+                IoError::UploadedFastqRead { source }.into()
+            }
+            #[cfg(feature = "server")]
+            InputOrigin::Uploaded => MalformedInputError::LocalParser {
+                source_label,
+                mate,
+                policy: policy.to_string(),
+                reads_seen: observer.reads_seen,
+                pairs_seen: observer.pairs_seen,
+                invalid_reads: observer.invalid_reads,
+                invalid_pairs: observer.invalid_pairs,
+                parser_error_kind: parse_error_kind_name(&source.kind).to_owned(),
+                source,
+            }
+            .into(),
             InputOrigin::Ena(accession) => IndeterminateInputError::Parser {
                 accession: accession.clone(),
                 mate: ena_mate,
@@ -260,6 +290,13 @@ pub(crate) mod constructors {
                 format,
             }
             .into(),
+            #[cfg(feature = "server")]
+            InputOrigin::Uploaded => MalformedInputError::UnsupportedFormat {
+                source_label,
+                mate,
+                format,
+            }
+            .into(),
         }
     }
 
@@ -333,6 +370,15 @@ pub(crate) mod constructors {
                 }
                 .into(),
             },
+            #[cfg(feature = "server")]
+            InputOrigin::Uploaded => MalformedInputError::InterleavedRecordCount {
+                source_label,
+                present_mate,
+                header,
+                complete_pairs_seen: observer.pairs_seen,
+                reads_seen: observer.reads_seen,
+            }
+            .into(),
         }
     }
 
@@ -350,6 +396,12 @@ pub(crate) mod constructors {
             }
             .into(),
             InputOrigin::Local(_) => MalformedInputError::PairConstruction {
+                source_label,
+                source,
+            }
+            .into(),
+            #[cfg(feature = "server")]
+            InputOrigin::Uploaded => MalformedInputError::PairConstruction {
                 source_label,
                 source,
             }
@@ -489,6 +541,9 @@ pub(crate) mod constructors {
 /// Terminal Nuclease failures grouped by stable process-response category.
 #[derive(Debug, Error)]
 pub(crate) enum RunError {
+    #[error("processing cancelled")]
+    Cancelled,
+
     #[error(transparent)]
     Usage(#[from] UsageError),
     #[error(transparent)]
@@ -507,6 +562,7 @@ impl RunError {
     /// Return the stable process status for this terminal failure category.
     pub(crate) fn exit_code(&self) -> ExitCode {
         match self {
+            Self::Cancelled => ExitCode::from(130),
             Self::Usage(_) => ExitCode::from(2),
             Self::MalformedInput(_) => ExitCode::from(65),
             Self::UnavailableInput(_) => ExitCode::from(66),
@@ -692,8 +748,10 @@ enum AccessionSyntaxProblem {
 pub(crate) enum UsageError {
     #[error("sorting resource overrides require --sort or --dedup")]
     SortResourcesWithoutOperation,
+
     #[error("sorting memory must be a positive integer in MiB that fits the platform byte limit")]
     SortMemoryBudget,
+
     #[error("invalid index construction parameters k={k}, w={w}")]
     IndexParameters {
         k: u8,
@@ -701,18 +759,40 @@ pub(crate) enum UsageError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+
     #[error("enrichment and depletion must not use the same source file: {enrich}, {deplete}")]
     SameSelectionSource { enrich: PathBuf, deplete: PathBuf },
+
     #[error(
         "saving the {role} index requires a reference source, not a prebuilt index or an absent source"
     )]
     SaveRequiresReference { role: &'static str },
+
     #[error("saved index destination already exists: {path}")]
     IndexDestinationExists { path: PathBuf },
+
     #[error("saved index destination {path} collides with another output {other}")]
     IndexOutputCollision { path: PathBuf, other: PathBuf },
+
     #[error("{role} minimizer hit threshold must be at least 1")]
     ZeroSelectionThreshold { role: &'static str },
+
+    #[error("an explicit {role} hit threshold requires a {role} source")]
+    SelectionThresholdRequiresSource { role: &'static str },
+
+    #[error("an explicit selection policy requires both enrichment and depletion sources")]
+    SelectionPolicyRequiresSources,
+
+    #[error("passthrough cannot be combined with {operation}")]
+    PassthroughConflict { operation: &'static str },
+
+    #[error("skipping invalid input requires a complete invalid-input report")]
+    SkipRequiresReport,
+
+    #[cfg(feature = "server")]
+    #[error("uploaded input does not support skipping invalid records")]
+    UploadedSkipUnsupported,
+
     #[error(
         "paired output paths imply different encodings\n\
          out1: {out1} ({encoding1})\n\
@@ -928,14 +1008,22 @@ pub(crate) enum EnaAvailabilityProblem {
 /// Resolved destination of one required scientific output stream.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum OutputDestination {
+    #[cfg(feature = "server")]
+    HttpResponse,
+
     Stdout,
     File(PathBuf),
-    MateFile { mate: MateSide, path: PathBuf },
+    MateFile {
+        mate: MateSide,
+        path: PathBuf,
+    },
 }
 
 impl fmt::Display for OutputDestination {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(feature = "server")]
+            Self::HttpResponse => formatter.write_str("HTTP response"),
             Self::Stdout => formatter.write_str("stdout"),
             Self::File(path) => write!(formatter, "{}", path.display()),
             Self::MateFile { mate, path } => {
@@ -948,6 +1036,13 @@ impl fmt::Display for OutputDestination {
 /// External local read, required-output, and requested-report failures.
 #[derive(Debug, Error)]
 pub(crate) enum IoError {
+    #[cfg(feature = "server")]
+    #[error("failed while reading uploaded FASTQ input")]
+    UploadedFastqRead {
+        #[source]
+        source: ParseError,
+    },
+
     #[error("sorting failed during {operation}")]
     Sort {
         operation: &'static str,

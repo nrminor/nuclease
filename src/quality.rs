@@ -2,6 +2,8 @@
 
 use std::{fmt, str::FromStr};
 
+use serde::Deserialize;
+
 use crate::{
     plan::{
         BuildPlan, PrepareExecutionStep, ReadTransform, TransformArena, TransformResult,
@@ -11,14 +13,32 @@ use crate::{
 };
 
 /// Supported numbers of quality-score bins for lossy FASTQ quality quantization.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(try_from = "u8")]
 pub(crate) enum QualityBinCount {
     /// Collapse quality scores into two bins.
     Two,
+
     /// Collapse quality scores into three bins.
     Three,
+
     /// Collapse quality scores into five bins.
     Five,
+}
+
+const QUALITY_BIN_COUNT_ERROR: &str = "quality bin count must be one of 2, 3, or 5";
+
+impl TryFrom<u8> for QualityBinCount {
+    type Error = String;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            2 => Ok(Self::Two),
+            3 => Ok(Self::Three),
+            5 => Ok(Self::Five),
+            _ => Err(QUALITY_BIN_COUNT_ERROR.to_owned()),
+        }
+    }
 }
 
 impl fmt::Display for QualityBinCount {
@@ -35,11 +55,9 @@ impl FromStr for QualityBinCount {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "2" => Ok(Self::Two),
-            "3" => Ok(Self::Three),
-            "5" => Ok(Self::Five),
-            _ => Err("quality bin count must be one of 2, 3, or 5".to_owned()),
+        match value.as_bytes() {
+            [digit @ b'0'..=b'9'] => Self::try_from(*digit - b'0'),
+            _ => Err(QUALITY_BIN_COUNT_ERROR.to_owned()),
         }
     }
 }
@@ -228,6 +246,34 @@ mod tests {
 
     use super::{QualityBin, QualityBinCount, QualityTrim};
 
+    #[test]
+    fn quality_bin_count_json_requires_supported_integers() {
+        for (input, expected) in [
+            ("2", QualityBinCount::Two),
+            ("3", QualityBinCount::Three),
+            ("5", QualityBinCount::Five),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<QualityBinCount>(input)
+                    .expect("supported numeric count should deserialize"),
+                expected
+            );
+        }
+
+        for input in ["4", "0", "256", "-1", "2.0", "\"2\"", "null"] {
+            assert!(
+                serde_json::from_str::<QualityBinCount>(input).is_err(),
+                "{input}"
+            );
+        }
+
+        assert_eq!(
+            serde_json::from_str::<Option<QualityBinCount>>("null")
+                .expect("null should deserialize as no count"),
+            None
+        );
+    }
+
     fn record(sequence: &'static [u8], quality: &'static [u8]) -> RecordView<'static> {
         RecordView::new(b"read1", sequence, quality)
     }
@@ -312,5 +358,14 @@ mod tests {
         assert_eq!("3".parse(), Ok(QualityBinCount::Three));
         assert_eq!("5".parse(), Ok(QualityBinCount::Five));
         assert!("4".parse::<QualityBinCount>().is_err());
+
+        for input in ["+2", "02", "2 ", "", "4"] {
+            assert_eq!(
+                input
+                    .parse::<QualityBinCount>()
+                    .expect_err("invalid count should fail"),
+                "quality bin count must be one of 2, 3, or 5"
+            );
+        }
     }
 }

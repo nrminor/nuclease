@@ -11,7 +11,7 @@ use needletail::errors::ParseError;
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 
 use crate::{
-    cli::AdmissionPolicy,
+    config::AdmissionPolicy,
     error::{self, InternalError, IoError, PairConstructionError, ReportWriteError, Result},
     record::MateSide,
 };

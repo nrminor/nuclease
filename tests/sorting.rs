@@ -38,7 +38,9 @@ fn records(bytes: &[u8]) -> Vec<String> {
     let lines: Vec<_> = text.lines().collect();
     assert_eq!(lines.len() % 4, 0, "complete FASTQ records: {text}");
     lines
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|record| {
             assert!(record[0].starts_with('@'), "FASTQ header");
             assert!(record[2].starts_with('+'), "FASTQ separator");
@@ -231,7 +233,9 @@ fn paired_dedup_treats_ordered_mates_as_one_atomic_key_and_counts_two_rejected_r
 
     assert_eq!(output.len(), 6);
     let mut keys: Vec<_> = output
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let r1_name = pair[0]
                 .lines()
@@ -473,7 +477,7 @@ fn merge_and_sort_keep_merged_singles_and_complete_unmerged_pairs() {
         "ACGTTGCAGTACGATCGTACGGAATTCGCCGATGACTGACCTAGGTCAGTACGATC"
     );
     assert_eq!(sequence(&output[5]), sequence(&output[4]));
-    for pair in output[..4].chunks_exact(2) {
+    for pair in output[..4].as_chunks::<2>().0 {
         assert_eq!(
             pair[0].lines().next().expect("R1").trim_end_matches("/1"),
             pair[1].lines().next().expect("R2").trim_end_matches("/2"),
@@ -550,7 +554,7 @@ fn merge_with_set_operations_reports_missing_input_without_a_success_summary() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, b"");
         assert!(!report.exists());
     }
 }
@@ -963,7 +967,7 @@ fn an_empty_postfilter_set_finishes_successfully_without_duplicate_rejections() 
                 command.arg("--paired");
             }
             let output = successful_stdout(command.output().expect("run"));
-            assert!(output.is_empty());
+            assert_eq!(output, b"");
             let report = summary(&report);
             assert_eq!(report["reads_seen"], 2);
             assert_eq!(report["reads_emitted"], 0);

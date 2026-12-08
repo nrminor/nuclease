@@ -8,6 +8,7 @@ use std::{
 };
 
 use deacon::{DEFAULT_KMER_LENGTH, DEFAULT_WINDOW_SIZE, FilterKernel, FilterParams, Index};
+use serde::Deserialize;
 
 use crate::{
     error::{InternalError, Result, UnavailableInputError, UsageError, constructors},
@@ -36,14 +37,18 @@ impl<'a> From<Option<&'a Path>> for SaveIndex<'a> {
 }
 
 /// How enrichment and depletion decisions are combined.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum SelectionPolicy {
     /// Require enrichment and reject depletion.
     #[default]
     DepletionVeto,
+
     /// Keep enrichment hits or reads without depletion hits.
     EnrichmentRescue,
 }
+
+const DEFAULT_MIN_HITS: usize = 2;
 
 #[derive(Clone)]
 struct SelectionIndex {
@@ -60,6 +65,77 @@ pub(crate) struct MinimizerFilter {
 }
 
 impl MinimizerFilter {
+    /// Load a prebuilt index once for reuse across uploaded runs.
+    #[cfg(feature = "server")]
+    pub(crate) fn load_shared(path: &Path) -> Result<Arc<Index>> {
+        Ok(load_index(path, "configured", DEFAULT_MIN_HITS)?.index)
+    }
+
+    /// Prepare per-run selection from shared immutable indexes and optional overrides.
+    #[cfg(feature = "server")]
+    pub(crate) fn from_shared(
+        enrich: Option<Arc<Index>>,
+        deplete: Option<Arc<Index>>,
+        enrich_min_hits: Option<usize>,
+        deplete_min_hits: Option<usize>,
+        policy: Option<SelectionPolicy>,
+    ) -> Result<Option<Self>> {
+        for (present, hits, role) in [
+            (enrich.is_some(), enrich_min_hits, "enrichment"),
+            (deplete.is_some(), deplete_min_hits, "depletion"),
+        ] {
+            if hits == Some(0) {
+                return Err(UsageError::ZeroSelectionThreshold { role }.into());
+            }
+
+            if hits.is_some() && !present {
+                return Err(UsageError::SelectionThresholdRequiresSource { role }.into());
+            }
+        }
+
+        if policy.is_some() && (enrich.is_none() || deplete.is_none()) {
+            return Err(UsageError::SelectionPolicyRequiresSources.into());
+        }
+
+        if enrich.is_none() && deplete.is_none() {
+            return Ok(None);
+        }
+
+        Ok(Some(Self {
+            enrich: enrich.map(|index| SelectionIndex {
+                index,
+                min_hits: enrich_min_hits.unwrap_or(DEFAULT_MIN_HITS),
+            }),
+            deplete: deplete.map(|index| SelectionIndex {
+                index,
+                min_hits: deplete_min_hits.unwrap_or(DEFAULT_MIN_HITS),
+            }),
+            policy: policy.unwrap_or_default(),
+        }))
+    }
+
+    /// Check that prepared indexes carry the requested per-run selection settings.
+    pub(crate) fn matches_settings(
+        &self,
+        enrich_min_hits: Option<usize>,
+        deplete_min_hits: Option<usize>,
+        policy: Option<SelectionPolicy>,
+    ) -> bool {
+        for (index, requested) in [
+            (self.enrich.as_ref(), enrich_min_hits),
+            (self.deplete.as_ref(), deplete_min_hits),
+        ] {
+            match index {
+                Some(index) if index.min_hits == requested.unwrap_or(DEFAULT_MIN_HITS) => {}
+                None if requested.is_none() => {}
+                _ => return false,
+            }
+        }
+
+        self.policy == policy.unwrap_or_default()
+            && (policy.is_none() || (self.enrich.is_some() && self.deplete.is_some()))
+    }
+
     /// Configure index paths, thresholds, and policy through named builder methods.
     pub(crate) fn builder<'a>() -> MinimizerFilterBuilder<'a> {
         MinimizerFilterBuilder::default()
@@ -84,6 +160,7 @@ impl MinimizerFilter {
                 return Err(UsageError::ZeroSelectionThreshold { role }.into());
             }
         }
+
         source::reject_same_sources(enrich_path, deplete_path)?;
         let enrich = enrich_path
             .map(|path| load_index(path, "enrichment", enrich_min_hits))
@@ -94,6 +171,7 @@ impl MinimizerFilter {
         if enrich.is_none() && deplete.is_none() {
             return Ok(None);
         }
+
         Ok(Some(Self {
             enrich,
             deplete,
@@ -189,10 +267,12 @@ impl<'a> MinimizerFilterBuilder<'a> {
             if path.is_some() && hits == Some(0) {
                 return Err(UsageError::ZeroSelectionThreshold { role }.into());
             }
+
             if path.is_none() && save.is_some() {
                 return Err(UsageError::SaveRequiresReference { role }.into());
             }
         }
+
         source::reject_same_sources(self.enrich_index, self.deplete_index)?;
         let k = self.k.unwrap_or(DEFAULT_KMER_LENGTH);
         let w = self.w.unwrap_or(DEFAULT_WINDOW_SIZE);
@@ -213,14 +293,16 @@ impl<'a> MinimizerFilterBuilder<'a> {
                     "index construction settings are unused: no reference source supplied"
                 );
             }
+
             return MinimizerFilter::load(
                 self.enrich_index,
-                self.enrich_min_hits.unwrap_or(2),
+                self.enrich_min_hits.unwrap_or(DEFAULT_MIN_HITS),
                 self.deplete_index,
-                self.deplete_min_hits.unwrap_or(2),
+                self.deplete_min_hits.unwrap_or(DEFAULT_MIN_HITS),
                 self.policy.unwrap_or_default(),
             );
         }
+
         // Validate shared settings before either construction or publication.
         deacon::Minimizers::new(k, w).map_err(|source| UsageError::IndexParameters {
             k,
@@ -240,10 +322,10 @@ impl<'a> MinimizerFilterBuilder<'a> {
         let saves = saved_paths.each_ref().map(|path| path.as_deref());
         source::validate_destinations(&saves, other_outputs)?;
         let enrich = enrich
-            .map(|source| source.prepare(k, w, self.enrich_min_hits.unwrap_or(2)))
+            .map(|source| source.prepare(k, w, self.enrich_min_hits.unwrap_or(DEFAULT_MIN_HITS)))
             .transpose()?;
         let deplete = deplete
-            .map(|source| source.prepare(k, w, self.deplete_min_hits.unwrap_or(2)))
+            .map(|source| source.prepare(k, w, self.deplete_min_hits.unwrap_or(DEFAULT_MIN_HITS)))
             .transpose()?;
         // Also check resolved file identity after publication (e.g. a case-insensitive
         // filesystem may resolve differently spelled, previously absent outputs).
