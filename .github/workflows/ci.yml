@@ -35,3 +35,6 @@ jobs:
 
       - name: Check optimized build
         run: mise run build-release
+
+      - name: Check server-enabled optimized build
+        run: mise run build-release-server

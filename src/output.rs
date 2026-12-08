@@ -13,6 +13,9 @@ use flate2::{Compression, write::GzEncoder};
 use serde::Deserialize;
 use thiserror::Error;
 
+#[cfg(feature = "server")]
+use crate::control::RunControl;
+
 use crate::{
     error::{InternalError, IoError, OutputDestination, Result, RunError, UsageError},
     observer::RunObserver,
@@ -255,6 +258,28 @@ pub enum OutputEncoding {
     Gzip,
 }
 
+/// Fully resolved representation of an HTTP output stream.
+#[cfg(feature = "server")]
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct OutputSettings {
+    /// Sequence record format.
+    pub format: OutputFormat,
+
+    /// Payload encoding, independent of HTTP content coding.
+    pub encoding: OutputEncoding,
+}
+
+#[cfg(feature = "server")]
+impl Default for OutputSettings {
+    fn default() -> Self {
+        Self {
+            format: OutputFormat::Fastq,
+            encoding: OutputEncoding::Plain,
+        }
+    }
+}
+
 impl OutputEncoding {
     const fn label(self) -> &'static str {
         match self {
@@ -493,24 +518,7 @@ fn build_single_handle(
     encoding: OutputEncoding,
     out: Option<PathBuf>,
 ) -> Result<SingleOutputHandle> {
-    let (writer, destination) = match out {
-        Some(path) => {
-            let destination = OutputDestination::File(path.clone());
-            (
-                finalizable_file_writer(&path, &destination, encoding)?,
-                destination,
-            )
-        }
-        None => (
-            finalizable_stdout_writer(encoding),
-            OutputDestination::Stdout,
-        ),
-    };
-
-    Ok(SingleOutputHandle {
-        inner: SingleOutput::new(StreamSink::new(writer, format)),
-        destination,
-    })
+    Ok(output_stream(format, encoding, out)?.single())
 }
 
 fn build_interleaved_paired_handle(
@@ -518,26 +526,7 @@ fn build_interleaved_paired_handle(
     encoding: OutputEncoding,
     out: Option<PathBuf>,
 ) -> Result<PairedOutputHandle> {
-    let (writer, destination) = match out {
-        Some(path) => {
-            let destination = OutputDestination::File(path.clone());
-            (
-                finalizable_file_writer(&path, &destination, encoding)?,
-                destination,
-            )
-        }
-        None => (
-            finalizable_stdout_writer(encoding),
-            OutputDestination::Stdout,
-        ),
-    };
-
-    Ok(PairedOutputHandle::Interleaved(Box::new(
-        InterleavedOutputHandle {
-            inner: InterleavedOutput::new(StreamSink::new(writer, format)),
-            destination,
-        },
-    )))
+    Ok(output_stream(format, encoding, out)?.interleaved())
 }
 
 fn build_split_paired_handle(
@@ -554,14 +543,24 @@ fn build_split_paired_handle(
         mate: crate::record::MateSide::Right,
         path: r2.clone(),
     };
-    let w1 = finalizable_file_writer(r1, &left_destination, encoding)?;
-    let w2 = finalizable_file_writer(r2, &right_destination, encoding)?;
+    let left = OutputStream::file(r1, left_destination, format, encoding)?;
+    let right = OutputStream::file(r2, right_destination, format, encoding)?;
 
-    Ok(PairedOutputHandle::Split(Box::new(SplitOutputHandle {
-        inner: SplitOutput::new(StreamSink::new(w1, format), StreamSink::new(w2, format)),
-        left_destination,
-        right_destination,
-    })))
+    Ok(PairedOutputHandle::Split(SplitOutputHandle { left, right }))
+}
+
+fn output_stream(
+    format: OutputFormat,
+    encoding: OutputEncoding,
+    out: Option<PathBuf>,
+) -> Result<OutputStream> {
+    match out {
+        Some(path) => {
+            let destination = OutputDestination::File(path.clone());
+            OutputStream::file(&path, destination, format, encoding)
+        }
+        None => Ok(OutputStream::stdout(format, encoding)),
+    }
 }
 
 impl BuildHandle for OutputPlan<Single, Stdout, Fastq, Plain> {
@@ -769,172 +768,40 @@ impl BuildHandle for OutputPlan<Paired, FilePair, Fasta, Gzip> {
 }
 
 #[derive(Debug, Error)]
-pub(crate) enum SinkError {
+enum SinkError {
     #[error("FASTQ record did not provide quality scores")]
     MissingQuality,
     #[error(transparent)]
     Io(#[from] io::Error),
 }
 
-pub(crate) type SinkResult<T> = std::result::Result<T, SinkError>;
-
-/// Generic sink that can write records implementing [`SequenceRecordRef`].
-pub(crate) trait RecordSink<R> {
-    /// Write one logical record to the sink.
-    fn write_record(&mut self, record: R) -> SinkResult<()>;
-}
-
-/// Record sink over one writable byte stream with a selected output format.
-pub(crate) struct StreamSink<W> {
-    writer: W,
+fn write_formatted<W: Write, R: SequenceRecordRef>(
+    writer: &mut W,
     format: OutputFormat,
-}
+    record: &R,
+) -> std::result::Result<(), SinkError> {
+    match format {
+        OutputFormat::Fastq => {
+            let quality = record.quality().ok_or(SinkError::MissingQuality)?;
 
-impl<W> StreamSink<W>
-where
-    W: Write,
-{
-    /// Construct a stream sink from a writable byte stream and output format.
-    pub fn new(writer: W, format: OutputFormat) -> Self {
-        Self { writer, format }
-    }
-
-    pub(crate) fn into_inner(self) -> W {
-        self.writer
-    }
-
-    fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.writer.write_all(bytes)
-    }
-}
-
-impl<W, R> RecordSink<R> for StreamSink<W>
-where
-    W: Write,
-    R: SequenceRecordRef,
-{
-    fn write_record(&mut self, record: R) -> SinkResult<()> {
-        match self.format {
-            OutputFormat::Fastq => {
-                let quality = record.quality().ok_or(SinkError::MissingQuality)?;
-
-                self.write_bytes(b"@")?;
-                self.write_bytes(record.header())?;
-                self.write_bytes(b"\n")?;
-                self.write_bytes(record.sequence())?;
-                self.write_bytes(b"\n+\n")?;
-                self.write_bytes(quality)?;
-                self.write_bytes(b"\n")?;
-            }
-            OutputFormat::Fasta => {
-                self.write_bytes(b">")?;
-                self.write_bytes(record.header())?;
-                self.write_bytes(b"\n")?;
-                self.write_bytes(record.sequence())?;
-                self.write_bytes(b"\n")?;
-            }
+            writer.write_all(b"@")?;
+            writer.write_all(record.header())?;
+            writer.write_all(b"\n")?;
+            writer.write_all(record.sequence())?;
+            writer.write_all(b"\n+\n")?;
+            writer.write_all(quality)?;
+            writer.write_all(b"\n")?;
         }
-
-        Ok(())
-    }
-}
-
-/// Single-stream output arrangement.
-pub(crate) struct SingleOutput<S> {
-    sink: S,
-}
-
-impl<S> SingleOutput<S> {
-    /// Construct a single-output arrangement from a sink.
-    pub fn new(sink: S) -> Self {
-        Self { sink }
+        OutputFormat::Fasta => {
+            writer.write_all(b">")?;
+            writer.write_all(record.header())?;
+            writer.write_all(b"\n")?;
+            writer.write_all(record.sequence())?;
+            writer.write_all(b"\n")?;
+        }
     }
 
-    pub(crate) fn into_inner(self) -> S {
-        self.sink
-    }
-}
-
-/// Trait for things that can consume one record at a time.
-#[cfg(test)]
-pub(crate) trait SingleRecordOutput {
-    /// Write one record.
-    fn write_record(&mut self, record: RecordView<'_>) -> SinkResult<()>;
-}
-
-#[cfg(test)]
-impl<S> SingleRecordOutput for SingleOutput<S>
-where
-    S: for<'a> RecordSink<RecordView<'a>>,
-{
-    fn write_record(&mut self, record: RecordView<'_>) -> SinkResult<()> {
-        self.sink.write_record(record)
-    }
-}
-
-/// Interleaved paired-output arrangement that writes both mates into one sink.
-pub(crate) struct InterleavedOutput<S> {
-    sink: S,
-}
-
-impl<S> InterleavedOutput<S> {
-    /// Construct an interleaved paired-output arrangement from one sink.
-    pub fn new(sink: S) -> Self {
-        Self { sink }
-    }
-
-    pub(crate) fn into_inner(self) -> S {
-        self.sink
-    }
-}
-
-/// Split paired-output arrangement that writes mates into separate sinks.
-pub(crate) struct SplitOutput<S1, S2> {
-    r1: S1,
-    r2: S2,
-}
-
-impl<S1, S2> SplitOutput<S1, S2> {
-    /// Construct a split paired-output arrangement from mate-specific sinks.
-    pub fn new(r1: S1, r2: S2) -> Self {
-        Self { r1, r2 }
-    }
-
-    pub(crate) fn into_parts(self) -> (S1, S2) {
-        (self.r1, self.r2)
-    }
-}
-
-/// Trait for things that can consume paired records.
-#[cfg(test)]
-pub(crate) trait PairedRecordOutput {
-    /// Write one logical pair of records.
-    fn write_pair(&mut self, r1: RecordView<'_>, r2: RecordView<'_>) -> SinkResult<()>;
-}
-
-#[cfg(test)]
-impl<S> PairedRecordOutput for InterleavedOutput<S>
-where
-    S: for<'a> RecordSink<RecordView<'a>>,
-{
-    fn write_pair(&mut self, r1: RecordView<'_>, r2: RecordView<'_>) -> SinkResult<()> {
-        self.sink.write_record(r1)?;
-        self.sink.write_record(r2)?;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-impl<S1, S2> PairedRecordOutput for SplitOutput<S1, S2>
-where
-    S1: for<'a> RecordSink<RecordView<'a>>,
-    S2: for<'a> RecordSink<RecordView<'a>>,
-{
-    fn write_pair(&mut self, r1: RecordView<'_>, r2: RecordView<'_>) -> SinkResult<()> {
-        self.r1.write_record(r1)?;
-        self.r2.write_record(r2)?;
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Internal trait for byte writers that need an explicit end-of-stream finalization step.
@@ -971,35 +838,168 @@ impl FinishableWrite for GzEncoder<BufWriter<File>> {
     }
 }
 
-type FinishableBox = Box<dyn FinishableWrite>;
-type StreamOutput = StreamSink<FinishableBox>;
-type SingleStreamOutput = SingleOutput<StreamOutput>;
-type InterleavedPairedOutput = InterleavedOutput<StreamOutput>;
-type SplitPairedOutput = SplitOutput<StreamOutput, StreamOutput>;
+#[cfg(feature = "server")]
+enum HttpEncoding<W: Write> {
+    Plain(BufWriter<W>),
+
+    Gzip(GzEncoder<BufWriter<W>>),
+}
+
+/// Own every buffered layer until borrowed finalization has succeeded. In particular,
+/// never move the encoder into a consuming finish: it could drop before we cancel.
+#[cfg(feature = "server")]
+struct HttpOutput<W: Write> {
+    inner: HttpEncoding<W>,
+    control: RunControl,
+    finished: bool,
+}
+
+#[cfg(feature = "server")]
+impl<W: Write> Write for HttpOutput<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match &mut self.inner {
+            HttpEncoding::Plain(writer) => writer.write(bytes),
+            HttpEncoding::Gzip(writer) => writer.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match &mut self.inner {
+            HttpEncoding::Plain(writer) => writer.flush(),
+            HttpEncoding::Gzip(writer) => writer.flush(),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl<W: Write> FinishableWrite for HttpOutput<W> {
+    fn finish(mut self: Box<Self>) -> io::Result<()> {
+        match &mut self.inner {
+            HttpEncoding::Plain(writer) => writer.flush()?,
+
+            HttpEncoding::Gzip(writer) => {
+                writer.try_finish()?;
+                writer.get_mut().flush()?;
+            }
+        }
+
+        self.finished = true;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "server")]
+impl<W: Write> Drop for HttpOutput<W> {
+    fn drop(&mut self) {
+        // Drop runs before fields, on ordinary errors and during unwinding alike.
+        if !self.finished {
+            self.control.cancel();
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+fn http_writer<W: Write + Send + 'static>(
+    writer: W,
+    encoding: OutputEncoding,
+    control: RunControl,
+) -> Box<dyn FinishableWrite> {
+    let writer = BufWriter::new(writer);
+    let inner = match encoding {
+        OutputEncoding::Plain => HttpEncoding::Plain(writer),
+
+        OutputEncoding::Gzip => {
+            let encoder = GzEncoder::new(writer, Compression::default());
+
+            HttpEncoding::Gzip(encoder)
+        }
+    };
+
+    Box::new(HttpOutput {
+        inner,
+        control,
+        finished: false,
+    })
+}
+
+/// An opened stream owns formatting, destination-aware errors, and finalization.
+pub(crate) struct OutputStream {
+    writer: Box<dyn FinishableWrite>,
+    format: OutputFormat,
+    destination: OutputDestination,
+}
+
+impl OutputStream {
+    fn stdout(format: OutputFormat, encoding: OutputEncoding) -> Self {
+        Self {
+            writer: finalizable_stdout_writer(encoding),
+            format,
+            destination: OutputDestination::Stdout,
+        }
+    }
+
+    fn file(
+        path: &PathBuf,
+        destination: OutputDestination,
+        format: OutputFormat,
+        encoding: OutputEncoding,
+    ) -> Result<Self> {
+        let writer = finalizable_file_writer(path, &destination, encoding)?;
+
+        Ok(Self {
+            writer,
+            format,
+            destination,
+        })
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn http_response<W: Write + Send + 'static>(
+        writer: W,
+        settings: OutputSettings,
+        control: RunControl,
+    ) -> Self {
+        Self {
+            writer: http_writer(writer, settings.encoding, control),
+            format: settings.format,
+            destination: OutputDestination::HttpResponse,
+        }
+    }
+
+    pub(crate) fn single(self) -> SingleOutputHandle {
+        SingleOutputHandle { stream: self }
+    }
+
+    pub(crate) fn interleaved(self) -> PairedOutputHandle {
+        PairedOutputHandle::Interleaved(InterleavedOutputHandle { stream: self })
+    }
+
+    fn write_record(&mut self, record: RecordView<'_>) -> Result<()> {
+        write_formatted(&mut self.writer, self.format, &record)
+            .map_err(|error| output_write_error(&self.destination, error))
+    }
+
+    fn finish(self) -> Result<()> {
+        self.writer
+            .finish()
+            .map_err(|source| output_finish_error(self.destination, source))
+    }
+}
 
 /// Opened single-output handle used by the pipeline after a single plan is built.
 pub(crate) struct SingleOutputHandle {
-    inner: SingleStreamOutput,
-    destination: OutputDestination,
+    stream: OutputStream,
 }
 
 impl SingleOutputHandle {
     /// Write one record to the resolved destination.
     pub fn write_record(&mut self, record: RecordView<'_>) -> Result<()> {
-        self.inner
-            .sink
-            .write_record(record)
-            .map_err(|error| output_write_error(&self.destination, error))
+        self.stream.write_record(record)
     }
 
     /// Finalize the underlying writer and make the output consumable.
     pub fn finish(self) -> Result<()> {
-        let Self { inner, destination } = self;
-        inner
-            .into_inner()
-            .into_inner()
-            .finish()
-            .map_err(|source| output_finish_error(destination, source))
+        self.stream.finish()
     }
 }
 
@@ -1013,22 +1013,19 @@ impl UnitOutput for SingleOutputHandle {
             self.write_record(record)?;
             observer.record_emitted(record.sequence().len());
         }
+
         Ok(())
     }
 }
 
 /// Opened interleaved paired-output handle hidden behind [`PairedOutputHandle`].
 pub(crate) struct InterleavedOutputHandle {
-    inner: InterleavedPairedOutput,
-    destination: OutputDestination,
+    stream: OutputStream,
 }
 
 impl InterleavedOutputHandle {
     fn write_record(&mut self, record: RecordView<'_>) -> Result<()> {
-        self.inner
-            .sink
-            .write_record(record)
-            .map_err(|error| output_write_error(&self.destination, error))
+        self.stream.write_record(record)
     }
 
     fn write_pair(&mut self, left: RecordView<'_>, right: RecordView<'_>) -> Result<()> {
@@ -1037,57 +1034,35 @@ impl InterleavedOutputHandle {
     }
 
     fn finish(self) -> Result<()> {
-        let Self { inner, destination } = self;
-        inner
-            .into_inner()
-            .into_inner()
-            .finish()
-            .map_err(|source| output_finish_error(destination, source))
+        self.stream.finish()
     }
 }
 
 /// Opened split paired-output handle hidden behind [`PairedOutputHandle`].
 pub(crate) struct SplitOutputHandle {
-    inner: SplitPairedOutput,
-    left_destination: OutputDestination,
-    right_destination: OutputDestination,
+    left: OutputStream,
+    right: OutputStream,
 }
 
 impl SplitOutputHandle {
     fn write_pair(&mut self, left: RecordView<'_>, right: RecordView<'_>) -> Result<()> {
-        self.inner
-            .r1
-            .write_record(left)
-            .map_err(|error| output_write_error(&self.left_destination, error))?;
-        self.inner
-            .r2
-            .write_record(right)
-            .map_err(|error| output_write_error(&self.right_destination, error))
+        self.left.write_record(left)?;
+        self.right.write_record(right)
     }
 
     fn finish(self) -> Result<()> {
-        let Self {
-            inner,
-            left_destination,
-            right_destination,
-        } = self;
-        let (r1, r2) = inner.into_parts();
-        r1.into_inner()
-            .finish()
-            .map_err(|source| output_finish_error(left_destination, source))?;
-        r2.into_inner()
-            .finish()
-            .map_err(|source| output_finish_error(right_destination, source))?;
-        Ok(())
+        self.left.finish()?;
+        self.right.finish()
     }
 }
 
 /// Opened paired-output handle used by the pipeline after a paired plan is built.
 pub(crate) enum PairedOutputHandle {
     /// Interleaved paired-output sink.
-    Interleaved(Box<InterleavedOutputHandle>),
+    Interleaved(InterleavedOutputHandle),
+
     /// Split paired-output sink.
-    Split(Box<SplitOutputHandle>),
+    Split(SplitOutputHandle),
 }
 
 impl PairedOutputHandle {
@@ -1111,6 +1086,7 @@ impl UnitOutput for PairedOutputHandle {
                 if outcome.rejection_count() > 0 {
                     observer.record_pair_rejected();
                 }
+
                 Ok(())
             }
             EmittedUnit::Single(record) => match self {
@@ -1147,7 +1123,7 @@ impl PairedOutputHandle {
 }
 
 /// Construct a stdout-backed writer with the requested output encoding.
-fn finalizable_stdout_writer(encoding: OutputEncoding) -> FinishableBox {
+fn finalizable_stdout_writer(encoding: OutputEncoding) -> Box<dyn FinishableWrite> {
     match encoding {
         OutputEncoding::Plain => Box::new(BufWriter::new(io::stdout())),
         OutputEncoding::Gzip => Box::new(GzEncoder::new(
@@ -1166,7 +1142,7 @@ fn finalizable_file_writer(
     path: &PathBuf,
     destination: &OutputDestination,
     encoding: OutputEncoding,
-) -> Result<FinishableBox> {
+) -> Result<Box<dyn FinishableWrite>> {
     let file = File::create(path).map_err(|source| IoError::CreateOutput {
         destination: destination.clone(),
         encoding: encoding.label(),
@@ -1218,7 +1194,7 @@ fn output_finish_error(destination: OutputDestination, source: io::Error) -> Run
 mod tests {
     use std::{
         fs,
-        io::{self, Cursor, Read as _, Write},
+        io::{self, Read as _, Write},
         path::PathBuf,
     };
 
@@ -1226,15 +1202,24 @@ mod tests {
     use flate2::read::GzDecoder;
     use tempfile::tempdir;
 
-    use super::{
-        FinishableBox, InterleavedOutput, OutputArgs, OutputEncoding, OutputFormat,
-        PairedRecordOutput, RecordSink, SingleOutput, SingleOutputHandle, SinkError, SplitOutput,
-        SplitOutputHandle, StreamSink,
-    };
     use crate::{
         error::{IoError, OutputDestination, RunError, UsageError},
+        output::{
+            OutputArgs, OutputEncoding, OutputFormat, OutputStream, PairedOutputHandle,
+            SingleOutputHandle, SplitOutputHandle,
+        },
         record::RecordView,
     };
+
+    #[test]
+    fn paired_handle_stays_small_without_outer_allocation() {
+        let bytes = std::mem::size_of::<PairedOutputHandle>();
+
+        assert!(
+            bytes <= 128,
+            "paired output handles occupy {bytes} bytes; reassess inline storage if they grow beyond 128 bytes"
+        );
+    }
 
     #[test]
     fn output_selection_json_uses_cli_tokens() {
@@ -1365,43 +1350,44 @@ mod tests {
     }
 
     #[test]
-    fn stream_sink_writes_fastq_records() -> Result<()> {
-        let mut sink = StreamSink::new(Vec::new(), OutputFormat::Fastq);
-        sink.write_record(RecordView::new(b"read1 sample=alpha", b"ACGT", b"IIII"))?;
+    fn single_output_writes_selected_record_format() -> Result<()> {
+        let temp = tempdir()?;
 
-        assert_eq!(sink.writer, b"@read1 sample=alpha\nACGT\n+\nIIII\n");
+        for (format, expected) in [
+            (
+                OutputFormat::Fastq,
+                &b"@read1 sample=alpha\nACGT\n+\nIIII\n"[..],
+            ),
+            (OutputFormat::Fasta, &b">read1 sample=alpha\nACGT\n"[..]),
+        ] {
+            let path = temp.path().join("output");
+            let mut output = OutputArgs::new(
+                format,
+                Some(OutputEncoding::Plain),
+                Some(path.clone()),
+                None,
+                None,
+            )
+            .resolve_single()?;
+            output.write_record(RecordView::new(b"read1 sample=alpha", b"ACGT", b"IIII"))?;
+            output.finish()?;
+
+            assert_eq!(fs::read(path)?, expected);
+        }
+
         Ok(())
-    }
-
-    #[test]
-    fn stream_sink_writes_fasta_records() -> Result<()> {
-        let mut sink = StreamSink::new(Vec::new(), OutputFormat::Fasta);
-        sink.write_record(RecordView::new(b"read1 sample=alpha", b"ACGT", b"IIII"))?;
-
-        assert_eq!(sink.writer, b">read1 sample=alpha\nACGT\n");
-        Ok(())
-    }
-
-    #[test]
-    fn stream_sink_preserves_broken_pipe_as_narrow_io_error() {
-        let mut sink = StreamSink::new(BrokenPipeWriter, OutputFormat::Fastq);
-        let error = sink
-            .write_record(RecordView::new(b"read1", b"ACGT", b"IIII"))
-            .expect_err("closed downstream pipe should fail");
-
-        let SinkError::Io(source) = error else {
-            panic!("generic sink should retain its narrow I/O error");
-        };
-        assert_eq!(source.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[test]
     fn output_handle_adds_actual_destination_to_write_error() {
         let destination = OutputDestination::File(PathBuf::from("results.fastq"));
-        let writer: FinishableBox = Box::new(BrokenPipeWriter);
+        let writer: Box<dyn super::FinishableWrite> = Box::new(BrokenPipeWriter);
         let mut handle = SingleOutputHandle {
-            inner: SingleOutput::new(StreamSink::new(writer, OutputFormat::Fastq)),
-            destination: destination.clone(),
+            stream: OutputStream {
+                writer,
+                format: OutputFormat::Fastq,
+                destination: destination.clone(),
+            },
         };
 
         let error = handle
@@ -1422,10 +1408,13 @@ mod tests {
     #[test]
     fn output_handle_adds_actual_destination_to_finalization_error() {
         let destination = OutputDestination::File(PathBuf::from("results.fastq.gz"));
-        let writer: FinishableBox = Box::new(FinalizeErrorWriter);
+        let writer: Box<dyn super::FinishableWrite> = Box::new(FinalizeErrorWriter);
         let handle = SingleOutputHandle {
-            inner: SingleOutput::new(StreamSink::new(writer, OutputFormat::Fastq)),
-            destination: destination.clone(),
+            stream: OutputStream {
+                writer,
+                format: OutputFormat::Fastq,
+                destination: destination.clone(),
+            },
         };
 
         let error = handle
@@ -1450,15 +1439,19 @@ mod tests {
             mate: crate::record::MateSide::Right,
             path: PathBuf::from("reads_2.fastq"),
         };
-        let left: FinishableBox = Box::new(SuccessfulWriter);
-        let right: FinishableBox = Box::new(BrokenPipeWriter);
+        let left: Box<dyn super::FinishableWrite> = Box::new(SuccessfulWriter);
+        let right: Box<dyn super::FinishableWrite> = Box::new(BrokenPipeWriter);
         let mut handle = SplitOutputHandle {
-            inner: SplitOutput::new(
-                StreamSink::new(left, OutputFormat::Fastq),
-                StreamSink::new(right, OutputFormat::Fastq),
-            ),
-            left_destination,
-            right_destination: right_destination.clone(),
+            left: OutputStream {
+                writer: left,
+                format: OutputFormat::Fastq,
+                destination: left_destination,
+            },
+            right: OutputStream {
+                writer: right,
+                format: OutputFormat::Fastq,
+                destination: right_destination.clone(),
+            },
         };
 
         let error = handle
@@ -1504,14 +1497,23 @@ mod tests {
 
     #[test]
     fn interleaved_output_writes_pairs_into_single_sink() -> Result<()> {
-        let sink = StreamSink::new(Cursor::new(Vec::new()), OutputFormat::Fastq);
-        let mut output = InterleavedOutput::new(sink);
+        let temp = tempdir()?;
+        let path = temp.path().join("interleaved.fastq");
+        let mut output = OutputArgs::new(
+            OutputFormat::Fastq,
+            Some(OutputEncoding::Plain),
+            Some(path.clone()),
+            None,
+            None,
+        )
+        .resolve_paired()?;
         output.write_pair(
             RecordView::new(b"r1/1", b"AAAA", b"IIII"),
             RecordView::new(b"r1/2", b"TTTT", b"JJJJ"),
         )?;
+        output.finish()?;
 
-        let bytes = output.into_inner().into_inner().into_inner();
+        let bytes = fs::read(path)?;
         assert_eq!(bytes, b"@r1/1\nAAAA\n+\nIIII\n@r1/2\nTTTT\n+\nJJJJ\n");
         Ok(())
     }
@@ -1631,5 +1633,276 @@ mod tests {
             error,
             RunError::Usage(UsageError::SingleOutputDestination)
         ));
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod http_tests {
+    use std::{
+        io::{self, Read, Write},
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::{Arc, Mutex},
+    };
+
+    use flate2::read::GzDecoder;
+
+    use crate::{
+        control::RunControl,
+        error::{IoError, RunError},
+        output::{OutputEncoding, OutputFormat, OutputSettings, OutputStream},
+        record::RecordView,
+    };
+
+    #[derive(Default)]
+    struct Observed {
+        bytes: Vec<u8>,
+        writes_cancelled: Vec<bool>,
+        drop_cancelled: Option<bool>,
+        flushes: usize,
+    }
+
+    struct Probe {
+        control: RunControl,
+        observed: Arc<Mutex<Observed>>,
+        fail_write: bool,
+        panic_flush: bool,
+    }
+
+    impl Write for Probe {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let cancelled = self.control.check().is_err();
+            let mut observed = self
+                .observed
+                .lock()
+                .expect("HTTP output probe mutex must not be poisoned");
+            observed.writes_cancelled.push(cancelled);
+
+            if cancelled {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+
+            if self.fail_write {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "original failure",
+                ));
+            }
+
+            observed.bytes.extend_from_slice(bytes);
+
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            assert!(!self.panic_flush, "injected finish panic");
+            self.observed
+                .lock()
+                .expect("HTTP output probe mutex must not be poisoned")
+                .flushes += 1;
+
+            Ok(())
+        }
+    }
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.observed
+                .lock()
+                .expect("HTTP output probe mutex must not be poisoned")
+                .drop_cancelled = Some(self.control.check().is_err());
+        }
+    }
+
+    fn probe(
+        control: &RunControl,
+        fail_write: bool,
+        panic_flush: bool,
+    ) -> (Probe, Arc<Mutex<Observed>>) {
+        let observed = Arc::new(Mutex::new(Observed::default()));
+        let writer = Probe {
+            control: control.clone(),
+            observed: observed.clone(),
+            fail_write,
+            panic_flush,
+        };
+
+        (writer, observed)
+    }
+
+    #[test]
+    fn abandoned_http_output_cancels_before_buffered_drop_writes() {
+        for encoding in [OutputEncoding::Plain, OutputEncoding::Gzip] {
+            let settings = OutputSettings {
+                format: OutputFormat::Fastq,
+                encoding,
+            };
+
+            for panic in [false, true] {
+                let control = RunControl::cancellable();
+                let (writer, observed) = probe(&control, false, false);
+
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    let mut output =
+                        OutputStream::http_response(writer, settings, control.clone()).single();
+
+                    output
+                        .write_record(RecordView::new(b"r", b"ACGT", b"IIII"))
+                        .expect("record should remain buffered before finalization or drop");
+
+                    {
+                        let observed = observed
+                            .lock()
+                            .expect("HTTP output probe mutex must not be poisoned");
+
+                        assert!(
+                            observed.writes_cancelled.is_empty(),
+                            "unexpected writes before finalization: {:?}",
+                            observed.writes_cancelled
+                        );
+                    }
+
+                    assert!(!panic, "injected worker panic");
+                    drop(output);
+                }));
+
+                assert_eq!(result.is_err(), panic);
+                assert!(matches!(control.check(), Err(RunError::Cancelled)));
+
+                let observed = observed
+                    .lock()
+                    .expect("HTTP output probe mutex must not be poisoned");
+                assert!(
+                    !observed.writes_cancelled.is_empty(),
+                    "buffer destruction should attempt a write after cancellation"
+                );
+                assert!(observed.writes_cancelled.iter().all(|cancelled| *cancelled));
+                assert_eq!(observed.drop_cancelled, Some(true));
+                assert!(
+                    observed.bytes.is_empty(),
+                    "abandoned output emitted bytes: {:?}",
+                    observed.bytes
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn successful_http_finish_flushes_plain_and_valid_gzip_without_cancelling() {
+        for encoding in [OutputEncoding::Plain, OutputEncoding::Gzip] {
+            let settings = OutputSettings {
+                format: OutputFormat::Fastq,
+                encoding,
+            };
+            let control = RunControl::cancellable();
+            let (writer, observed) = probe(&control, false, false);
+            let mut output =
+                OutputStream::http_response(writer, settings, control.clone()).interleaved();
+
+            output
+                .write_pair(
+                    RecordView::new(b"r/1", b"AC", b"II"),
+                    RecordView::new(b"r/2", b"GT", b"JJ"),
+                )
+                .expect("HTTP paired record writes should succeed");
+            output
+                .finish()
+                .expect("HTTP output finalization should succeed");
+
+            assert!(control.check().is_ok());
+
+            let observed = observed
+                .lock()
+                .expect("HTTP output probe mutex must not be poisoned");
+            assert_eq!(observed.drop_cancelled, Some(false));
+            assert!(observed.flushes > 0);
+            assert!(
+                !observed.writes_cancelled.is_empty(),
+                "successful finalization should flush buffered records to the writer"
+            );
+            assert!(observed.writes_cancelled.iter().all(|cancelled| !cancelled));
+
+            let bytes = match encoding {
+                OutputEncoding::Plain => observed.bytes.clone(),
+                OutputEncoding::Gzip => {
+                    let mut bytes = Vec::new();
+                    GzDecoder::new(observed.bytes.as_slice())
+                        .read_to_end(&mut bytes)
+                        .expect("finished gzip output must decode with a valid trailer");
+
+                    bytes
+                }
+            };
+
+            assert_eq!(bytes, b"@r/1\nAC\n+\nII\n@r/2\nGT\n+\nJJ\n");
+        }
+    }
+
+    #[test]
+    fn failed_http_finish_preserves_error_and_cancels_before_destructor_retry() {
+        for encoding in [OutputEncoding::Plain, OutputEncoding::Gzip] {
+            let settings = OutputSettings {
+                format: OutputFormat::Fastq,
+                encoding,
+            };
+            let control = RunControl::cancellable();
+            let (writer, observed) = probe(&control, true, false);
+            let mut output =
+                OutputStream::http_response(writer, settings, control.clone()).single();
+
+            output
+                .write_record(RecordView::new(b"r", b"AC", b"II"))
+                .expect("record should remain buffered before finalization or drop");
+
+            let error = output
+                .finish()
+                .expect_err("injected write failure must fail HTTP finalization");
+            let RunError::Io(IoError::FinalizeOutput { source, .. }) = error else {
+                panic!("expected original finalization error");
+            };
+
+            assert_eq!(source.kind(), io::ErrorKind::StorageFull);
+            assert_eq!(source.to_string(), "original failure");
+            assert!(matches!(control.check(), Err(RunError::Cancelled)));
+
+            let observed = observed
+                .lock()
+                .expect("HTTP output probe mutex must not be poisoned");
+            assert_eq!(observed.writes_cancelled.first(), Some(&false));
+            assert!(observed.writes_cancelled.len() >= 2);
+            assert!(
+                observed.writes_cancelled[1..]
+                    .iter()
+                    .all(|cancelled| *cancelled)
+            );
+            assert_eq!(observed.drop_cancelled, Some(true));
+        }
+    }
+
+    #[test]
+    fn panic_inside_consuming_http_finish_cancels_before_writer_destruction() {
+        for encoding in [OutputEncoding::Plain, OutputEncoding::Gzip] {
+            let settings = OutputSettings {
+                format: OutputFormat::Fastq,
+                encoding,
+            };
+            let control = RunControl::cancellable();
+            let (writer, observed) = probe(&control, false, true);
+            let mut output =
+                OutputStream::http_response(writer, settings, control.clone()).single();
+
+            output
+                .write_record(RecordView::new(b"r", b"AC", b"II"))
+                .expect("record should remain buffered before finalization or drop");
+
+            assert!(catch_unwind(AssertUnwindSafe(|| output.finish())).is_err());
+            assert!(matches!(control.check(), Err(RunError::Cancelled)));
+            assert_eq!(
+                observed
+                    .lock()
+                    .expect("HTTP output probe mutex must not be poisoned")
+                    .drop_cancelled,
+                Some(true)
+            );
+        }
     }
 }

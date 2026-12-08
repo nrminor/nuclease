@@ -42,7 +42,7 @@ This downloads the latest release's pre-built binary for your platform. If binar
 
 When `CONDA_PREFIX` is set by a conda, mamba, or pixi environment, the installer places the binary in `$CONDA_PREFIX/bin`. Otherwise, it installs to `$HOME/.local/bin`, which may need to be added to `PATH`. Source builds require Cargo; outside a conda-compatible environment, the installer installs Rust through rustup if Cargo is missing. Inside an environment, it instead asks you to install Rust there.
 
-To install directly from crates.io with Rust 1.95 or later and your platform's build tools, use the command for your architecture:
+To install directly from crates.io with Rust 1.100 or later and your platform's build tools, use the command for your architecture:
 
 ```sh
 # x86-64 (AVX2 required)
@@ -143,11 +143,82 @@ In designing nuclease, a fair amount of thought was put into how to handle inval
 
 Paired input validates matching identifiers and rejects explicit mate designations that contradict the input position, such as `/2` in the left identifier or `/1` in the right. Under `skip`, admission failures discard the complete pair. Invalid-input events include parser evidence under `failure` or typed pair-construction evidence under `error`; header evidence in pair errors uses escaped, bounded excerpts.
 
+## Streaming HTTP server
+
+With a server-enabled nuclease installation, start a loopback instance with:
+
+```sh
+nuclease server --listen 127.0.0.1:8080
+```
+
+Server mode is not available in v0.10.1 or earlier. The server accepts one plain or gzip-compressed FASTQ upload, containing either single reads or interleaved pairs. It does not accept separate mate uploads, FASTA input, remote input URLs, or `on_invalid_input: "skip"`. Output can be FASTQ or FASTA, plain or gzip.
+
+For example, send this JSON body to `POST /runs`:
+
+```json
+{
+  "input": "interleaved-paired",
+  "processing": {
+    "min_length": 100
+  },
+  "output": {
+    "format": "fastq",
+    "encoding": "gzip"
+  }
+}
+```
+
+Failed runs can leave partial output, including a syntactically readable prefix. Discard it or write to a temporary destination and promote it only after confirmed success. Sorting can defer all output until input EOF, so neither a quiet response nor output EOF alone establishes success.
+
+### Protocol and scientific settings
+
+| Request | Purpose |
+| --- | --- |
+| `POST /runs` | Create a run with an `application/json` body; returns 201 and its `id`. |
+| `PUT /runs/{id}/input` | Stream the FASTQ bytes as `application/octet-stream`; returns 204 only after successful processing and cleanup. |
+| `GET /runs/{id}/output` | Claim and stream the output once. |
+| `GET /runs/{id}` | Read the current or retained terminal status. |
+
+Start the input and output requests concurrently, in either order. **Do not wait for the upload response before opening output:** the worker waits for both streams, and bounded buffers propagate backpressure. Send gzip files as compressed bytes without an HTTP `Content-Encoding: gzip` header; input compression is detected by the server, not decoded by HTTP middleware. Output uses `application/gzip` or `application/octet-stream` according to the requested encoding.
+
+One run reserves the instance, including while waiting for its streams. There is no queue. Busy instances or a full retained-status store reject creation with 503; duplicate stream claims return 409. Streams cannot be resumed or claimed again. Output `HEAD` probes return 405 without claiming or cancelling the run. Status eventually becomes `completed`, `failed`, or `cancelled`; success requires `completed`, a complete report, and no processing or cleanup error. An early HTTP 200 on the output stream is not a success verdict.
+
+The `processing` object uses the shared [scientific settings](src/config.rs), including their defaults and validation, with underscore-separated field names. Enum values use their documented CLI tokens. `input` is `single` or `interleaved-paired`; output `format` is `fastq` or `fasta`, and `encoding` is `plain` or `gzip`. The request defaults to plain FASTQ output. Unknown request/settings fields are rejected. Optional top-level `enrich` and `deplete` values name indexes configured by the operator; they are not client-supplied filesystem paths.
+
+Status includes nullable `report`, `error`, and `cleanup_error` fields. A report contains `complete` and the ordinary processing `summary`. There is no report before scientific processing begins; failures after processing begins retain partial observations with `complete: false`. Diagnostics are bounded, not an exhaustive invalid-input log. Terminal results are immutable and are lost on server restart.
+
+### Configuration and operating limits
+
+Choose a TOML file with `--config`, then `NUCLEASE_SERVER_CONFIG`, or implicitly `./nuclease.server.toml`. An explicitly selected missing file is an error; an absent implicit file is allowed. There is no parent-directory search or file merging. Each setting resolves as explicit CLI option, then its `NUCLEASE_SERVER_*` environment variable, then the selected file, then the default. `nuclease server --help` lists the exact options and environment names.
+
+The file accepts top-level `listen` and `scratch_dir`, an `[indexes]` label-to-path table, and a `[limits]` table using the underscore-separated names below. Index labels contain 1–128 ASCII letters, digits, underscores, hyphens, or periods. Indexes are loaded before listening and shared read-only across runs. File-relative paths resolve beside the configuration file; CLI/environment-relative paths resolve from the invocation directory. Unknown fields and invalid types are errors even when another source overrides the value.
+
+| Limit | Default | Meaning |
+| --- | --- | --- |
+| `waiting_seconds` | 300 | Deadline for both stream claims, not an execution timeout. |
+| `status_retention_seconds` | 3600 | Terminal-status retention; unexpired records are not evicted to admit work. |
+| `max_run_records` | 256 | Maximum stored run records. |
+| `json_bytes` | 65,536 | Maximum creation-request body. |
+| `input_buffer_bytes` | 1,048,576 | Input transport capacity. |
+| `output_buffer_bytes` | 1,048,576 | Output transport capacity. |
+| `io_stall_seconds` | 300 | No progress while input is demanded or output is blocked. |
+| `sort_memory_mib` | 1024 | Modeled sorting budget in MiB, not total memory. |
+| `max_decoded_bytes` | 1,099,511,627,776 | Maximum decoded input per run: 1 TiB. |
+| `max_line_bytes` | 1,048,576 | Maximum decoded bytes per physical input line. |
+
+Buffer and sorting budgets are **not hard RSS or scratch-disk limits**. Indexes, parser and codec buffers, spill metadata, and merge work consume additional resources. Configure process-memory containment and a quota-limited scratch volume for deployment. Cancellation is cooperative: an ongoing dependency sort, spill, merge, or classification operation may delay it. The instance stays occupied until the worker actually exits and scratch cleanup completes.
+
+The server defaults to system temporary storage; use a dedicated `scratch_dir` for an operated instance. Normal completion and cancellation check scratch cleanup. A cleanup failure remains visible and blocks further admission; investigate it before restarting. Crashes or aborts can leave `nuclease-*` scratch directories. With that instance stopped and its workers gone, inspect and remove only directories known to belong to it. Startup does not automatically sweep leftovers.
+
+Authentication, authorization, and TLS belong at a trusted reverse proxy or equivalent infrastructure. Do not expose the unauthenticated listener directly. Disable request and response buffering and configure proxy body limits/timeouts for concurrent, long-lived streams.
+
 ## Contributing to nuclease
 
 Nuclease exists in part because I like developing tools in Rust with future hacking in mind. That ethos is pervasive in nuclease, with clear pathways for adding new operations to be run on FASTQs via the `ReadFilter` and `ReadTransform` traits.
 
 The published crate currently provides the CLI, not a library API. The examples below show how to extend the code inside this repository.
+
+Default source builds are CLI-only. Server builds enable the `server` Cargo feature; from a development checkout, `mise run build-release-server` builds the server-enabled binary.
 
 Run `mise run test` for tests or `mise run check` for all checks. Property tests live in `src/property_tests/`, grouped by behavior, and run with the ordinary suite. Proptest shrinks failures and saves replay seeds under `tests/fixtures/proptest/`; retain useful seeds in version control and promote discovered counterexamples into named regressions. Deacon interoperability fixtures are checked in, so these tests need neither a Deacon installation nor network access.
 

@@ -65,6 +65,55 @@ pub(crate) struct MinimizerFilter {
 }
 
 impl MinimizerFilter {
+    /// Load a prebuilt index once for reuse across uploaded runs.
+    #[cfg(feature = "server")]
+    pub(crate) fn load_shared(path: &Path) -> Result<Arc<Index>> {
+        Ok(load_index(path, "configured", DEFAULT_MIN_HITS)?.index)
+    }
+
+    /// Prepare per-run selection from shared immutable indexes and optional overrides.
+    #[cfg(feature = "server")]
+    pub(crate) fn from_shared(
+        enrich: Option<Arc<Index>>,
+        deplete: Option<Arc<Index>>,
+        enrich_min_hits: Option<usize>,
+        deplete_min_hits: Option<usize>,
+        policy: Option<SelectionPolicy>,
+    ) -> Result<Option<Self>> {
+        for (present, hits, role) in [
+            (enrich.is_some(), enrich_min_hits, "enrichment"),
+            (deplete.is_some(), deplete_min_hits, "depletion"),
+        ] {
+            if hits == Some(0) {
+                return Err(UsageError::ZeroSelectionThreshold { role }.into());
+            }
+
+            if hits.is_some() && !present {
+                return Err(UsageError::SelectionThresholdRequiresSource { role }.into());
+            }
+        }
+
+        if policy.is_some() && (enrich.is_none() || deplete.is_none()) {
+            return Err(UsageError::SelectionPolicyRequiresSources.into());
+        }
+
+        if enrich.is_none() && deplete.is_none() {
+            return Ok(None);
+        }
+
+        Ok(Some(Self {
+            enrich: enrich.map(|index| SelectionIndex {
+                index,
+                min_hits: enrich_min_hits.unwrap_or(DEFAULT_MIN_HITS),
+            }),
+            deplete: deplete.map(|index| SelectionIndex {
+                index,
+                min_hits: deplete_min_hits.unwrap_or(DEFAULT_MIN_HITS),
+            }),
+            policy: policy.unwrap_or_default(),
+        }))
+    }
+
     /// Check that prepared indexes carry the requested per-run selection settings.
     pub(crate) fn matches_settings(
         &self,

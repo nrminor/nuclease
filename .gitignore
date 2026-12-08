@@ -28,6 +28,14 @@
 
 !src/
 !src/*.rs
+!src/server/
+!src/server/config.rs
+!src/server/input.rs
+!src/server/bridge.rs
+!src/server/status.rs
+!src/server/worker.rs
+!src/server/runtime.rs
+!src/server/http.rs
 !src/property_tests/
 !src/property_tests/*.rs
 !src/filter/

@@ -64,6 +64,14 @@ pub const STYLES: Styles = Styles::styled()
     .valid(AnsiColor::Green.on_default().effects(Effects::BOLD))
     .invalid(AnsiColor::Yellow.on_default().effects(Effects::BOLD));
 
+/// Optional commands available in a server-enabled build.
+#[cfg(feature = "server")]
+#[derive(Clone, Debug, clap::Subcommand)]
+pub(crate) enum Command {
+    /// Serve uploaded FASTQ over HTTP; authentication and TLS belong at the reverse proxy.
+    Server(crate::server::ServerArgs),
+}
+
 /// Rendering and logging policy derived from `-v`/`-q` flags and terminal capabilities.
 pub(crate) struct UiPolicy {
     /// Maximum tracing level to emit, or `None` when tracing should stay disabled.
@@ -91,7 +99,16 @@ pub(crate) struct UiPolicy {
         .args(["ena", "input", "in1"])
 ))]
 #[command(group(ArgGroup::new("set_operations").multiple(true).args(["sort", "dedup"]))) ]
+#[cfg_attr(
+    feature = "server",
+    command(subcommand_negates_reqs = true, args_conflicts_with_subcommands = true)
+)]
 pub struct Cli {
+    /// Run an optional service instead of ordinary command-line processing.
+    #[cfg(feature = "server")]
+    #[command(subcommand)]
+    pub(crate) command: Option<Command>,
+
     /// Enrichment source: a Deacon index or FASTA/FASTQ reference (optionally compressed).
     #[arg(long, conflicts_with = "passthrough", help_heading = "Selection")]
     pub enrich_index: Option<PathBuf>,
@@ -426,6 +443,9 @@ mod tests {
 
     fn base_cli() -> Cli {
         Cli {
+            #[cfg(feature = "server")]
+            command: None,
+
             index_kmer_length: None,
             index_window_size: None,
             save_enrich_index: None,
@@ -464,6 +484,39 @@ mod tests {
             .expect("minimal local input should parse");
 
         assert_eq!(cli.progress_every, 1_234);
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn server_command_does_not_require_processing_input() {
+        let cli = Cli::try_parse_from(["nuclease", "server", "--listen", "127.0.0.1:9000"])
+            .expect("server arguments without read inputs");
+
+        let Some(super::Command::Server(args)) = cli.command else {
+            panic!("server command was not selected");
+        };
+
+        assert_eq!(args.listen.map(|address| address.port()), Some(9000));
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn server_command_does_not_silently_ignore_processing_flags() {
+        for arguments in [
+            vec!["nuclease", "--in", "reads.fastq", "server"],
+            vec!["nuclease", "--min-length", "100", "server"],
+            vec!["nuclease", "server", "--in", "reads.fastq"],
+        ] {
+            assert!(Cli::try_parse_from(arguments).is_err());
+        }
+
+        assert!(Cli::try_parse_from(["nuclease", "--min-length", "100"]).is_err());
+    }
+
+    #[cfg(not(feature = "server"))]
+    #[test]
+    fn cli_only_build_has_no_server_command() {
+        assert!(Cli::try_parse_from(["nuclease", "server"]).is_err());
     }
 
     #[test]
@@ -553,6 +606,9 @@ mod tests {
     #[test]
     fn ingress_returns_ena_variant_for_accession_input() -> Result<()> {
         let cli = Cli {
+            #[cfg(feature = "server")]
+            command: None,
+
             index_kmer_length: None,
             index_window_size: None,
             save_enrich_index: None,
@@ -586,6 +642,9 @@ mod tests {
     #[test]
     fn ingress_returns_local_paired_variant_when_both_fastqs_are_present() -> Result<()> {
         let cli = Cli {
+            #[cfg(feature = "server")]
+            command: None,
+
             index_kmer_length: None,
             index_window_size: None,
             save_enrich_index: None,

@@ -82,7 +82,7 @@ jobs:
 
       - name: Install Rust
         # Keep this version aligned with rust-toolchain.toml and mise.toml.
-        uses: dtolnay/rust-toolchain@1.96.0
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.target }}
 
@@ -102,12 +102,12 @@ jobs:
       - name: Build with cross
         if: matrix.use_cross
         run: |
-          cross build --release --locked --target ${{ matrix.target }}
+          cross build --release --locked --features server --target ${{ matrix.target }}
 
       - name: Build with cargo
         if: '!matrix.use_cross'
         run: |
-          cargo build --release --locked --target ${{ matrix.target }}
+          cargo build --release --locked --features server --target ${{ matrix.target }}
 
       - name: Package
         run: |

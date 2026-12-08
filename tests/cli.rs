@@ -1,6 +1,7 @@
 //! CLI contract tests for `nuclease`.
 
 use std::{
+    fmt::Write as _,
     fs,
     process::{Command, Stdio},
 };
@@ -159,7 +160,7 @@ fn truncated_indexes_are_malformed_before_input_or_output_open() {
             .expect("run");
         assert_eq!(output.status.code(), Some(65), "prefix length {length}");
         assert!(String::from_utf8_lossy(&output.stderr).contains("depletion"));
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, b"");
         assert!(!output_path.exists());
     }
 }
@@ -192,7 +193,7 @@ fn selection_rejects_pair_before_merge() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, b"");
     let summary: Value =
         serde_json::from_slice(&fs::read(summary).expect("summary")).expect("JSON");
     assert_eq!(summary["reads_rejected"], 2);
@@ -1386,7 +1387,7 @@ fn split_length_mismatch_is_reported_before_unsupported_mate_format() {
                 .expect("nuclease should run");
 
             assert_eq!(output.status.code(), Some(65));
-            assert!(output.stdout.is_empty());
+            assert_eq!(output.stdout, b"");
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
                 stderr.contains("parser_error_kind=unequal_lengths"),
@@ -1593,7 +1594,7 @@ fn paired_filter_reports_suppressed_passing_mate() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, b"");
     let summary: Value =
         serde_json::from_str(&fs::read_to_string(summary).expect("summary")).expect("JSON");
     assert_eq!(summary["reads_rejected"], 1);
@@ -2425,4 +2426,213 @@ fn paired_identifier_mismatch_skip_continues_with_later_pairs() {
     let event: Value = serde_json::from_str(report.trim()).expect("event should be JSON");
     assert_eq!(event["kind"], "pair_identifier_mismatch");
     assert_eq!(event["continued"], true);
+}
+
+#[test]
+fn split_parser_failures_preserve_asymmetric_precedence() {
+    for policy in ["error", "skip"] {
+        for unsupported_left in [false, true] {
+            let temp = tempdir().expect("create precedence fixture");
+            let input1 = temp.path().join("left");
+            let input2 = temp.path().join("right");
+            let report = temp.path().join("invalid.jsonl");
+            let summary = temp.path().join("summary.json");
+
+            let (left, right, mate, reads_seen, pairs_seen, expected_output) = if unsupported_left {
+                (
+                    b">left\nACGT\n".as_slice(),
+                    b"@bad/2\nTTTT\n!\nKKKK\n".as_slice(),
+                    "right",
+                    1,
+                    1,
+                    b"".as_slice(),
+                )
+            } else {
+                (
+                    b"@first/1\nAAAA\n+\nIIII\n\n@later/1\nCCCC\n+\nJJJJ\n".as_slice(),
+                    b"@first/2\nTTTT\n+\nKKKK\n@bad/2\nGGGG\n+\nL\n".as_slice(),
+                    "left",
+                    3,
+                    2,
+                    b"@first/1\nAAAA\n+\nIIII\n@first/2\nTTTT\n+\nKKKK\n".as_slice(),
+                )
+            };
+
+            fs::write(&input1, left).expect("write left fixture");
+            fs::write(&input2, right).expect("write right fixture");
+
+            let output = nuclease()
+                .args([
+                    "--in1",
+                    input1.to_str().expect("UTF-8 left path"),
+                    "--in2",
+                    input2.to_str().expect("UTF-8 right path"),
+                    "--passthrough",
+                    "--on-invalid-input",
+                    policy,
+                    "--invalid-input-report",
+                    report.to_str().expect("UTF-8 report path"),
+                    "--summary",
+                    summary.to_str().expect("UTF-8 summary path"),
+                    "-qqq",
+                ])
+                .output()
+                .expect("run precedence fixture");
+
+            assert_eq!(
+                output.status.code(),
+                Some(65),
+                "{policy}, {unsupported_left}"
+            );
+            assert_eq!(output.stdout, expected_output);
+
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let kind = if unsupported_left {
+                "invalid_separator"
+            } else {
+                "invalid_start"
+            };
+
+            assert!(
+                stderr.contains(&format!("parser_error_kind={kind}")),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains(&format!(
+                    "invalid_reads=1 invalid_pairs={}",
+                    u8::from(unsupported_left)
+                )),
+                "{stderr}"
+            );
+
+            let events = fs::read_to_string(report)
+                .expect("read precedence report")
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).expect("parse event"))
+                .collect::<Vec<_>>();
+
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["mate"], mate);
+            assert_eq!(events[0]["failure"]["parser_kind"], kind);
+            assert_eq!(events[0]["continued"], false);
+            assert_eq!(events[0]["reads_seen"], reads_seen);
+            assert_eq!(events[0]["pairs_seen"], pairs_seen);
+            assert!(!summary.exists());
+        }
+    }
+}
+
+#[test]
+fn interleaved_identifier_mismatch_skip_continues_with_later_pairs() {
+    let temp = tempdir().expect("create interleaved fixture");
+    let input = temp.path().join("reads.fastq");
+    let report = temp.path().join("invalid.jsonl");
+    let summary = temp.path().join("summary.json");
+
+    fs::write(
+        &input,
+        b"@bad1/1\nAAAA\n+\nIIII\n@bad2/2\nTTTT\n+\nKKKK\n@good/1\nCCCC\n+\nJJJJ\n@good/2\nGGGG\n+\nLLLL\n",
+    ).expect("write interleaved fixture");
+
+    let output = nuclease()
+        .args([
+            "--in",
+            input.to_str().expect("UTF-8 input path"),
+            "--paired",
+            "--passthrough",
+            "--on-invalid-input",
+            "skip",
+            "--invalid-input-report",
+            report.to_str().expect("UTF-8 report path"),
+            "--summary",
+            summary.to_str().expect("UTF-8 summary path"),
+            "-qqq",
+        ])
+        .output()
+        .expect("run interleaved fixture");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout,
+        b"@good/1\nCCCC\n+\nJJJJ\n@good/2\nGGGG\n+\nLLLL\n"
+    );
+
+    let event: Value =
+        serde_json::from_str(fs::read_to_string(report).expect("read report").trim())
+            .expect("exactly one event");
+
+    assert_eq!(event["kind"], "pair_identifier_mismatch");
+    assert_eq!(event["continued"], true);
+
+    let summary: Value = serde_json::from_str(&fs::read_to_string(summary).expect("read summary"))
+        .expect("parse summary");
+
+    assert_eq!(summary["reads_seen"], 4);
+    assert_eq!(summary["pairs_seen"], 2);
+    assert_eq!(summary["invalid_pairs"], 1);
+    assert_eq!(summary["pairs_emitted"], 1);
+}
+
+#[test]
+fn interleaved_passthrough_preserves_variable_sized_mates_across_refills() {
+    let temp = tempdir().expect("create variable-sized fixture");
+    let input = temp.path().join("reads.fastq");
+    let summary = temp.path().join("summary.json");
+    let mut fixture = String::new();
+    let mut bases = 0;
+
+    for (index, left_len, right_len, header_len) in [
+        (0, 131_073, 7, 257),
+        (1, 1, 131_079, 1),
+        (2, 262_147, 3, 513),
+    ] {
+        let name = format!("pair-{index}-{}", "x".repeat(header_len));
+        let left = "A".repeat(left_len);
+        let right = "T".repeat(right_len);
+        let left_quality = "I".repeat(left_len);
+        let right_quality = "K".repeat(right_len);
+
+        write!(
+            fixture,
+            "@{name}/1\n{left}\n+\n{left_quality}\n@{name}/2\n{right}\n+\n{right_quality}\n"
+        )
+        .expect("write in-memory FASTQ fixture");
+
+        bases += left_len + right_len;
+    }
+
+    fs::write(&input, &fixture).expect("write variable-sized fixture");
+
+    let output = nuclease()
+        .args([
+            "--in",
+            input.to_str().expect("UTF-8 input path"),
+            "--paired",
+            "--passthrough",
+            "--summary",
+            summary.to_str().expect("UTF-8 summary path"),
+            "-qqq",
+        ])
+        .output()
+        .expect("run variable-sized fixture");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, fixture.as_bytes());
+
+    let summary: Value = serde_json::from_str(&fs::read_to_string(summary).expect("read summary"))
+        .expect("parse summary");
+
+    assert_eq!(summary["reads_seen"], 6);
+    assert_eq!(summary["reads_emitted"], 6);
+    assert_eq!(summary["pairs_seen"], 3);
+    assert_eq!(summary["pairs_emitted"], 3);
+    assert_eq!(summary["bases_seen"], bases);
 }

@@ -34,6 +34,10 @@ pub struct RunContext {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IngressMode {
+    /// Reads were supplied in an HTTP upload.
+    #[cfg(feature = "server")]
+    Uploaded,
+
     /// Reads were streamed from ENA.
     Ena,
     /// Reads were read from local FASTQ files.
@@ -233,6 +237,8 @@ fn write_context(output: &mut String, summary: &RunSummary) {
         match summary.context.ingress_mode {
             IngressMode::Ena => "ena",
             IngressMode::Local => "local",
+            #[cfg(feature = "server")]
+            IngressMode::Uploaded => "uploaded",
         }
     );
     let _ = writeln!(
