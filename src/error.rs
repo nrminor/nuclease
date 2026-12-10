@@ -583,7 +583,7 @@ impl From<MalformedInputError> for RunError {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct HeaderExcerpt {
     bytes: [u8; HEADER_EXCERPT_BYTES],
-    len: u8,
+    len: usize,
     truncated: bool,
 }
 
@@ -595,7 +595,7 @@ impl HeaderExcerpt {
         bytes[..copied].copy_from_slice(&header[..copied]);
         Self {
             bytes,
-            len: u8::try_from(copied).expect("header excerpt bound should fit in u8"),
+            len: copied,
             truncated: header.len() > copied,
         }
     }
@@ -603,7 +603,7 @@ impl HeaderExcerpt {
 
 impl fmt::Display for HeaderExcerpt {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in &self.bytes[..usize::from(self.len)] {
+        for byte in &self.bytes[..self.len] {
             for escaped in std::ascii::escape_default(*byte) {
                 formatter.write_char(char::from(escaped))?;
             }
@@ -1468,7 +1468,13 @@ pub(crate) enum InternalError {
     PlanInvariant { detail: String },
 
     #[error(
-        "replacement sequence and quality lengths differ header={header} sequence_len={sequence_len} quality_len={quality_len}\n\
+        "Nuclease reached an invalid output-builder state: {detail}\n\
+         help: report this as a Nuclease bug"
+    )]
+    OutputInvariant { detail: &'static str },
+
+    #[error(
+        "record sequence and quality lengths differ header={header} sequence_len={sequence_len} quality_len={quality_len}\n\
          help: report this as a Nuclease bug"
     )]
     ReplacementLength {

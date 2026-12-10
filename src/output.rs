@@ -367,6 +367,26 @@ impl<L, D, F, E> OutputPlan<L, D, F, E> {
     }
 }
 
+impl<F, E> OutputPlan<Paired, FilePair, F, E> {
+    fn split_paths(&self) -> Result<(&PathBuf, &PathBuf)> {
+        let first = self
+            .state
+            .out1
+            .as_ref()
+            .ok_or(InternalError::OutputInvariant {
+                detail: "split output is missing the first mate path",
+            })?;
+        let second = self
+            .state
+            .out2
+            .as_ref()
+            .ok_or(InternalError::OutputInvariant {
+                detail: "split output is missing the second mate path",
+            })?;
+        Ok((first, second))
+    }
+}
+
 impl<F, E> OutputPlan<Single, Unset, F, E> {
     /// Direct single-end output to stdout.
     pub fn stdout(self) -> OutputPlan<Single, Stdout, F, E> {
@@ -695,18 +715,8 @@ impl BuildHandle for OutputPlan<Paired, FilePair, Fastq, Plain> {
     type Handle = PairedOutputHandle;
 
     fn build(self) -> Result<Self::Handle> {
-        build_split_paired_handle(
-            OutputFormat::Fastq,
-            OutputEncoding::Plain,
-            self.state
-                .out1
-                .as_ref()
-                .expect("split file mate 1 path must be present"),
-            self.state
-                .out2
-                .as_ref()
-                .expect("split file mate 2 path must be present"),
-        )
+        let (first, second) = self.split_paths()?;
+        build_split_paired_handle(OutputFormat::Fastq, OutputEncoding::Plain, first, second)
     }
 }
 
@@ -714,18 +724,8 @@ impl BuildHandle for OutputPlan<Paired, FilePair, Fastq, Gzip> {
     type Handle = PairedOutputHandle;
 
     fn build(self) -> Result<Self::Handle> {
-        build_split_paired_handle(
-            OutputFormat::Fastq,
-            OutputEncoding::Gzip,
-            self.state
-                .out1
-                .as_ref()
-                .expect("split file mate 1 path must be present"),
-            self.state
-                .out2
-                .as_ref()
-                .expect("split file mate 2 path must be present"),
-        )
+        let (first, second) = self.split_paths()?;
+        build_split_paired_handle(OutputFormat::Fastq, OutputEncoding::Gzip, first, second)
     }
 }
 
@@ -733,18 +733,8 @@ impl BuildHandle for OutputPlan<Paired, FilePair, Fasta, Plain> {
     type Handle = PairedOutputHandle;
 
     fn build(self) -> Result<Self::Handle> {
-        build_split_paired_handle(
-            OutputFormat::Fasta,
-            OutputEncoding::Plain,
-            self.state
-                .out1
-                .as_ref()
-                .expect("split file mate 1 path must be present"),
-            self.state
-                .out2
-                .as_ref()
-                .expect("split file mate 2 path must be present"),
-        )
+        let (first, second) = self.split_paths()?;
+        build_split_paired_handle(OutputFormat::Fasta, OutputEncoding::Plain, first, second)
     }
 }
 
@@ -752,18 +742,8 @@ impl BuildHandle for OutputPlan<Paired, FilePair, Fasta, Gzip> {
     type Handle = PairedOutputHandle;
 
     fn build(self) -> Result<Self::Handle> {
-        build_split_paired_handle(
-            OutputFormat::Fasta,
-            OutputEncoding::Gzip,
-            self.state
-                .out1
-                .as_ref()
-                .expect("split file mate 1 path must be present"),
-            self.state
-                .out2
-                .as_ref()
-                .expect("split file mate 2 path must be present"),
-        )
+        let (first, second) = self.split_paths()?;
+        build_split_paired_handle(OutputFormat::Fasta, OutputEncoding::Gzip, first, second)
     }
 }
 
@@ -1203,13 +1183,31 @@ mod tests {
     use tempfile::tempdir;
 
     use crate::{
-        error::{IoError, OutputDestination, RunError, UsageError},
+        error::{InternalError, IoError, OutputDestination, RunError, UsageError},
         output::{
-            OutputArgs, OutputEncoding, OutputFormat, OutputStream, PairedOutputHandle,
-            SingleOutputHandle, SplitOutputHandle,
+            OutputArgs, OutputBuilder, OutputEncoding, OutputFormat, OutputStream,
+            PairedOutputHandle, SingleOutputHandle, SplitOutputHandle,
         },
         record::RecordView,
     };
+
+    #[test]
+    fn split_output_reports_missing_mate_paths_before_opening_files() {
+        for missing_first in [true, false] {
+            let mut plan = OutputBuilder::new()
+                .paired()
+                .split_files(PathBuf::from("left"), PathBuf::from("right"));
+            if missing_first {
+                plan.state.out1 = None;
+            } else {
+                plan.state.out2 = None;
+            }
+            assert!(matches!(
+                plan.build(),
+                Err(RunError::Internal(InternalError::OutputInvariant { .. }))
+            ));
+        }
+    }
 
     #[test]
     fn paired_handle_stays_small_without_outer_allocation() {
@@ -1641,7 +1639,7 @@ mod http_tests {
     use std::{
         io::{self, Read, Write},
         panic::{AssertUnwindSafe, catch_unwind},
-        sync::{Arc, Mutex},
+        sync::{Arc, Mutex, PoisonError},
     };
 
     use flate2::read::GzDecoder;
@@ -1674,7 +1672,7 @@ mod http_tests {
             let mut observed = self
                 .observed
                 .lock()
-                .expect("HTTP output probe mutex must not be poisoned");
+                .map_err(|_| io::Error::other("HTTP output probe mutex is poisoned"))?;
             observed.writes_cancelled.push(cancelled);
 
             if cancelled {
@@ -1697,7 +1695,7 @@ mod http_tests {
             assert!(!self.panic_flush, "injected finish panic");
             self.observed
                 .lock()
-                .expect("HTTP output probe mutex must not be poisoned")
+                .map_err(|_| io::Error::other("HTTP output probe mutex is poisoned"))?
                 .flushes += 1;
 
             Ok(())
@@ -1706,9 +1704,10 @@ mod http_tests {
 
     impl Drop for Probe {
         fn drop(&mut self) {
+            // Preserve cleanup evidence during unwinding without clearing the poison flag.
             self.observed
                 .lock()
-                .expect("HTTP output probe mutex must not be poisoned")
+                .unwrap_or_else(PoisonError::into_inner)
                 .drop_cancelled = Some(self.control.check().is_err());
         }
     }

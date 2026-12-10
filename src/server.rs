@@ -242,6 +242,8 @@ mod tests {
             )
             .expect("independent plan");
             let mut observer = RunObserver::new("upload".to_owned());
+            plan.bind(&mut observer)
+                .expect("a fresh execution should bind to an unused observer");
             let mut emitted = 0;
 
             plan.execute(

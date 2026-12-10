@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use needletail::errors::ParseError;
@@ -13,7 +14,7 @@ use serde::{Serialize, Serializer, ser::SerializeStruct};
 use crate::{
     config::AdmissionPolicy,
     error::{self, InternalError, IoError, PairConstructionError, ReportWriteError, Result},
-    record::MateSide,
+    record::{MateSide, RecordCounts},
 };
 
 const INVALID_INPUT_SAMPLE_LIMIT: usize = 20;
@@ -379,10 +380,140 @@ impl InvalidInputLog {
     }
 }
 
+/// One operation occurrence in logical plan order, independent of its code.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct StageId(usize);
+
+impl StageId {
+    /// Identify a stage by its zero-based logical position.
+    pub(crate) fn new(index: usize) -> Self {
+        Self(index)
+    }
+}
+
+/// Structural observations for one logical plan stage.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(crate) struct StageSummary {
+    index: usize,
+    code: &'static str,
+    entered: RecordCounts,
+    emitted: RecordCounts,
+}
+
+impl StageSummary {
+    /// Start a stage with zero observed traffic.
+    pub(crate) fn new(id: StageId, code: &'static str) -> Self {
+        Self {
+            index: id.0,
+            code,
+            entered: RecordCounts::default(),
+            emitted: RecordCounts::default(),
+        }
+    }
+
+    /// Zero-based position in the logical plan.
+    pub(crate) fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Stable operation code supplied by the prepared worker.
+    pub(crate) fn code(&self) -> &'static str {
+        self.code
+    }
+
+    /// Counts observed immediately before invoking this stage.
+    pub(crate) fn entered(&self) -> RecordCounts {
+        self.entered
+    }
+
+    /// Counts observed before forwarding this stage's outputs.
+    pub(crate) fn emitted(&self) -> RecordCounts {
+        self.emitted
+    }
+
+    fn record_entry(&mut self, counts: RecordCounts) -> Result<()> {
+        let next =
+            self.entered
+                .checked_add(counts)
+                .ok_or_else(|| InternalError::PlanInvariant {
+                    detail: format!(
+                        "stage {} ({}) entered-count overflow: current={:?}, adding={counts:?}",
+                        self.index, self.code, self.entered,
+                    ),
+                })?;
+
+        self.entered = next;
+        Ok(())
+    }
+
+    fn record_emission(&mut self, counts: RecordCounts) -> Result<()> {
+        let next =
+            self.emitted
+                .checked_add(counts)
+                .ok_or_else(|| InternalError::PlanInvariant {
+                    detail: format!(
+                        "stage {} ({}) emitted-count overflow: current={:?}, adding={counts:?}",
+                        self.index, self.code, self.emitted,
+                    ),
+                })?;
+
+        self.emitted = next;
+        Ok(())
+    }
+
+    /// Construct a snapshot containing artificial counts for report tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        index: usize,
+        code: &'static str,
+        entered: RecordCounts,
+        emitted: RecordCounts,
+    ) -> Self {
+        Self {
+            index,
+            code,
+            entered,
+            emitted,
+        }
+    }
+}
+
+/// Snapshot of observed stage traffic, separate from output finalization.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(crate) struct PlanSummary {
+    drained: bool,
+    stages: Vec<StageSummary>,
+}
+
+impl PlanSummary {
+    /// Whether every stage finished successfully at verified EOF.
+    pub(crate) fn drained(&self) -> bool {
+        self.drained
+    }
+
+    /// Stage snapshots in logical order, including stages never reached.
+    pub(crate) fn stages(&self) -> &[StageSummary] {
+        &self.stages
+    }
+
+    /// Construct an independent snapshot for report presentation tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(drained: bool, stages: Vec<StageSummary>) -> Self {
+        Self { drained, stages }
+    }
+}
+
+#[derive(Debug)]
+struct PlanObservation {
+    observer_id: Arc<()>,
+    summary: PlanSummary,
+}
+
 /// Mutable observation state for one preprocessing run.
 #[derive(Debug)]
 pub struct RunObserver {
     source_label: String,
+    plan: Option<PlanObservation>,
     /// Number of records observed from ingress.
     pub reads_seen: u64,
     /// Number of records emitted to the configured output.
@@ -417,6 +548,7 @@ impl RunObserver {
     pub fn new(source_label: String) -> Self {
         Self {
             source_label,
+            plan: None,
             reads_seen: 0,
             reads_emitted: 0,
             reads_rejected: 0,
@@ -432,6 +564,139 @@ impl RunObserver {
             transform_counts: BTreeMap::new(),
             invalid_input: InvalidInputLog::default(),
         }
+    }
+
+    /// Initialize all stages once, without overwriting earlier observations.
+    pub(crate) fn start_plan(&mut self, stages: Vec<StageSummary>) -> Result<Arc<()>> {
+        if self.plan.is_some() {
+            return Err(InternalError::PlanInvariant {
+                detail: "cannot initialize stage accounting: this observer already contains a plan"
+                    .to_owned(),
+            }
+            .into());
+        }
+
+        for (index, stage) in stages.iter().enumerate() {
+            if stage.index != index {
+                return Err(InternalError::PlanInvariant {
+                    detail: format!(
+                        "cannot initialize stage accounting: position {index} contains stage {} ({})",
+                        stage.index, stage.code,
+                    ),
+                }.into());
+            }
+        }
+
+        let observer_id = Arc::new(());
+        self.plan = Some(PlanObservation {
+            observer_id: Arc::clone(&observer_id),
+            summary: PlanSummary {
+                drained: false,
+                stages,
+            },
+        });
+
+        Ok(observer_id)
+    }
+
+    /// Verify the observer association before a root execution or drain.
+    pub(crate) fn check_plan(&self, expected: &Arc<()>) -> Result<()> {
+        let observation = self.plan_observation()?;
+
+        if !Arc::ptr_eq(expected, &observation.observer_id) {
+            return Err(InternalError::PlanInvariant {
+                detail:
+                    "cannot execute plan with a different observer: use the observer passed to bind"
+                        .to_owned(),
+            }
+            .into());
+        }
+
+        Ok(())
+    }
+
+    /// Record traffic before invoking a logical stage.
+    pub(crate) fn stage_entered(&mut self, stage: StageId, counts: RecordCounts) -> Result<()> {
+        self.stage_mut(stage)?.record_entry(counts)
+    }
+
+    /// Record traffic before forwarding a logical stage's output.
+    pub(crate) fn stage_emitted(&mut self, stage: StageId, counts: RecordCounts) -> Result<()> {
+        self.stage_mut(stage)?.record_emission(counts)
+    }
+
+    /// Return a read-only snapshot view, or no observation for an uninitialized executor.
+    pub(crate) fn plan(&self) -> Option<&PlanSummary> {
+        self.plan.as_ref().map(|plan| &plan.summary)
+    }
+
+    /// Retrieve one stage without assuming that an index is valid.
+    pub(crate) fn stage(&self, stage: StageId) -> Result<&StageSummary> {
+        let observation = self.plan_observation()?;
+        let stage_count = observation.summary.stages.len();
+
+        observation.summary.stages.get(stage.0).ok_or_else(|| {
+            InternalError::PlanInvariant {
+                detail: format!(
+                    "unknown stage {}: this observer contains {stage_count} stages",
+                    stage.0,
+                ),
+            }
+            .into()
+        })
+    }
+
+    /// Mark successful processing completion, independently of output finalization.
+    pub(crate) fn mark_drained(&mut self) -> Result<()> {
+        self.plan_observation_mut()?.summary.drained = true;
+        Ok(())
+    }
+
+    fn plan_observation(&self) -> Result<&PlanObservation> {
+        self.plan.as_ref().ok_or_else(|| {
+            InternalError::PlanInvariant {
+                detail: "stage accounting is unavailable: initialize the observer before executing the plan"
+                    .to_owned(),
+            }.into()
+        })
+    }
+
+    fn plan_observation_mut(&mut self) -> Result<&mut PlanObservation> {
+        self.plan.as_mut().ok_or_else(|| {
+            InternalError::PlanInvariant {
+                detail: "stage accounting is unavailable: initialize the observer before executing the plan"
+                    .to_owned(),
+            }.into()
+        })
+    }
+
+    fn stage_mut(&mut self, stage: StageId) -> Result<&mut StageSummary> {
+        let observation = self.plan_observation_mut()?;
+        let stage_count = observation.summary.stages.len();
+
+        observation.summary.stages.get_mut(stage.0).ok_or_else(|| {
+            InternalError::PlanInvariant {
+                detail: format!(
+                    "unknown stage {}: this observer contains {stage_count} stages",
+                    stage.0,
+                ),
+            }
+            .into()
+        })
+    }
+
+    /// Seed otherwise unreachable counter values for overflow and serialization-limit tests.
+    #[cfg(test)]
+    pub(crate) fn set_stage_counts_for_test(
+        &mut self,
+        stage: StageId,
+        entered: RecordCounts,
+        emitted: RecordCounts,
+    ) -> Result<()> {
+        let summary = self.stage_mut(stage)?;
+        summary.entered = entered;
+        summary.emitted = emitted;
+        Ok(())
     }
 
     /// Install a JSONL report writer for invalid-input events.
@@ -622,9 +887,77 @@ mod tests {
 
     use super::{
         InvalidInputEvent, InvalidInputLog, InvalidInputReport, MateSide, RecordParseFailure,
-        RunObserver, finalize_invalid_input_report, write_invalid_input_event_to,
+        RunObserver, StageId, StageSummary, finalize_invalid_input_report,
+        write_invalid_input_event_to,
     };
-    use crate::error::{self, IoError, ReportWriteError, RunError};
+    use crate::{
+        error::{self, InternalError, IoError, ReportWriteError, RunError},
+        record::RecordCounts,
+    };
+
+    #[test]
+    fn stage_observations_reject_missing_or_invalid_stages_without_panicking() -> error::Result<()>
+    {
+        let mut observer = RunObserver::new("stage error test".to_owned());
+        let counts = RecordCounts::single(7)?;
+        let missing = observer
+            .stage_entered(StageId::new(0), counts)
+            .expect_err("an uninitialized observer cannot accept stage traffic");
+        assert!(
+            matches!(missing, RunError::Internal(InternalError::PlanInvariant { detail })
+            if detail.contains("initialize the observer"))
+        );
+
+        assert!(
+            observer
+                .start_plan(vec![StageSummary::new(StageId::new(1), "filter")])
+                .is_err()
+        );
+        assert!(observer.plan().is_none());
+
+        observer.start_plan(vec![StageSummary::new(StageId::new(0), "filter")])?;
+        let before = observer.plan().cloned();
+        let missing = observer
+            .stage_emitted(StageId::new(1), counts)
+            .expect_err("a one-stage plan cannot accept traffic for stage one");
+        assert!(
+            matches!(missing, RunError::Internal(InternalError::PlanInvariant { detail })
+            if detail.contains("unknown stage 1") && detail.contains("1 stages"))
+        );
+        assert_eq!(observer.plan(), before.as_ref());
+
+        Ok(())
+    }
+
+    #[test]
+    fn stage_overflow_identifies_the_operation_direction_and_attempted_counts() -> error::Result<()>
+    {
+        let mut observer = RunObserver::new("stage overflow test".to_owned());
+        let stage = StageId::new(0);
+        observer.start_plan(vec![StageSummary::new(stage, "merge_pairs")])?;
+        let maximum = RecordCounts::for_test(0, 0, u64::MAX);
+        observer.set_stage_counts_for_test(stage, maximum, maximum)?;
+        let delta = RecordCounts::pair(7, 11)?;
+
+        for (error, direction) in [
+            (observer.stage_entered(stage, delta), "entered"),
+            (observer.stage_emitted(stage, delta), "emitted"),
+        ] {
+            let error = error.expect_err("adding bases to a maximum counter must fail atomically");
+            assert!(
+                matches!(error, RunError::Internal(InternalError::PlanInvariant { detail })
+                if detail.contains("stage 0 (merge_pairs)")
+                    && detail.contains(direction)
+                    && detail.contains("18446744073709551615")
+                    && detail.contains("adding=RecordCounts { units: 1, records: 2, bases: 18 }"))
+            );
+        }
+
+        let summary = observer.stage(stage)?;
+        assert_eq!(summary.entered(), maximum);
+        assert_eq!(summary.emitted(), maximum);
+        Ok(())
+    }
 
     #[test]
     fn duplicate_accounting_counts_units_without_suppressing_mates() {

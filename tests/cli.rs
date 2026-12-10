@@ -14,6 +14,169 @@ fn nuclease() -> Command {
     Command::new(env!("CARGO_BIN_EXE_nuclease"))
 }
 
+fn run_stage_summary(fixture: &[u8], args: &[&str]) -> (Value, Vec<u8>) {
+    let temp = tempdir().expect("tempdir");
+    let input = temp.path().join("reads.fastq");
+    let report = temp.path().join("summary.json");
+    fs::write(&input, fixture).expect("write input");
+    let output = nuclease()
+        .arg("--in")
+        .arg(&input)
+        .args(args)
+        .arg("--summary")
+        .arg(&report)
+        .arg("-qqq")
+        .output()
+        .expect("run nuclease");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary =
+        serde_json::from_slice(&fs::read(report).expect("read summary")).expect("summary JSON");
+    (summary, output.stdout)
+}
+
+fn drained_stages(summary: &Value) -> &[Value] {
+    let plan = summary["plan"].as_object().expect("registered plan object");
+    assert_eq!(plan["drained"], true);
+    let stages = plan["stages"].as_array().expect("logical stages");
+    for (index, stage) in stages.iter().enumerate() {
+        assert_eq!(stage["index"], index, "stage indexes follow logical order");
+        assert_ne!(stage["code"].as_str().expect("operation code"), "");
+        for boundary in ["entered", "emitted"] {
+            for counter in ["units", "records", "bases"] {
+                assert!(
+                    stage[boundary][counter].as_u64().is_some(),
+                    "stage {index} {boundary}.{counter} must be a u64: {stage}"
+                );
+            }
+        }
+    }
+    for adjacent in stages.windows(2) {
+        assert_eq!(
+            adjacent[0]["emitted"], adjacent[1]["entered"],
+            "all outputs reach the next logical stage, including buffered drains"
+        );
+    }
+    stages
+}
+
+fn assert_stage_traffic(actual: &Value, units: u64, records: u64, bases: u64) {
+    assert_eq!(actual["units"], units, "unit traffic: {actual}");
+    assert_eq!(actual["records"], records, "record traffic: {actual}");
+    assert_eq!(actual["bases"], bases, "base traffic: {actual}");
+}
+
+#[test]
+fn stage_summary_tracks_pair_merging_filtering_and_buffered_deduplication() {
+    let mut fixture = String::new();
+    for name in ["a", "b"] {
+        writeln!(fixture, "@{name}/1\nACGTTGCAGTACGATCGTACGGAATTCGCCGATGACTGACCTAGGTCAGTACGATC\n+\nIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\n@{name}/2\nGATCGTACTGACCTAGGTCAGTCATCGGCGAATTCCGTACGATCGTACTGCAACGT\n+\nIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII")
+            .expect("mergeable pair fixture");
+    }
+    fixture.push_str("@short/1\nAA\n+\nII\n@short/2\nAA\n+\nII\n");
+    let (summary, output) = run_stage_summary(
+        fixture.as_bytes(),
+        &[
+            "--paired",
+            "--merge-pairs",
+            "--merge-min-overlap",
+            "4",
+            "--min-length",
+            "3",
+            "--min-mean-q",
+            "0",
+            "--min-entropy",
+            "0",
+            "--sort",
+            "--dedup",
+        ],
+    );
+    let stages = drained_stages(&summary);
+    let merge = stages.first().expect("merge stage");
+    assert_eq!(merge["code"], "merge_pairs");
+    assert_stage_traffic(&merge["entered"], 3, 6, 228);
+    assert_stage_traffic(&merge["emitted"], 3, 4, 116);
+    let dedup = stages.last().expect("dedup stage");
+    assert_eq!(dedup["code"], "dedup");
+    assert_stage_traffic(&dedup["entered"], 2, 2, 112);
+    assert_stage_traffic(&dedup["emitted"], 1, 1, 56);
+    let filtering: Vec<_> = stages[1..stages.len() - 1]
+        .iter()
+        .filter(|stage| stage["entered"] != stage["emitted"])
+        .collect();
+    assert_eq!(filtering.len(), 1, "only length filtering removes traffic");
+    assert_stage_traffic(&filtering[0]["entered"], 3, 4, 116);
+    assert_stage_traffic(&filtering[0]["emitted"], 2, 2, 112);
+    assert_ne!(filtering[0]["code"], "too_short");
+    assert_eq!(summary["reads_seen"], 6);
+    assert_eq!(summary["reads_emitted"], 1);
+    assert_eq!(summary["reads_rejected"], 3);
+    assert_eq!(summary["reads_suppressed"], 0);
+    assert_eq!(summary["pairs_seen"], 3);
+    assert_eq!(summary["pairs_emitted"], 1);
+    assert_eq!(summary["pairs_rejected"], 2);
+    assert_eq!(summary["transform_breakdown"][0]["code"], "merge_pairs");
+    assert_eq!(summary["transform_breakdown"][0]["count"], 2);
+    for (code, count) in [("too_short", 2), ("duplicate", 1)] {
+        let rejection = summary["rejection_breakdown"]
+            .as_array()
+            .expect("rejections")
+            .iter()
+            .find(|entry| entry["code"] == code)
+            .expect("rejection reason");
+        assert_eq!(rejection["count"], count);
+    }
+    assert_eq!(output.split(|&byte| byte == b'\n').count(), 5);
+    assert_eq!(
+        output.split(|&byte| byte == b'\n').nth(1),
+        Some(&b"ACGTTGCAGTACGATCGTACGGAATTCGCCGATGACTGACCTAGGTCAGTACGATC"[..])
+    );
+}
+
+#[test]
+fn stage_summary_distinguishes_disabled_steps_from_enabled_unreached_steps() {
+    let (summary, output) = run_stage_summary(
+        b"@short\nAC\n+\nII\n",
+        &["--min-length", "3", "--bin-qualities", "--sort"],
+    );
+    assert_eq!(output, b"");
+    let stages = drained_stages(&summary);
+    assert!(!stages.iter().any(|stage| stage["code"] == "merge_pairs"));
+    assert!(!stages.iter().any(|stage| stage["code"] == "trim_adapters"));
+    assert!(stages.iter().any(|stage| stage["code"] == "quality_bin"));
+    let rejection_index = stages
+        .iter()
+        .position(|stage| stage["entered"]["units"] == 1 && stage["emitted"]["units"] == 0)
+        .expect("length filter rejects input");
+    assert_stage_traffic(&stages[rejection_index]["entered"], 1, 1, 2);
+    assert!(
+        rejection_index + 1 < stages.len(),
+        "enabled stages remain after rejection"
+    );
+    for stage in &stages[rejection_index + 1..] {
+        assert_stage_traffic(&stage["entered"], 0, 0, 0);
+        assert_stage_traffic(&stage["emitted"], 0, 0, 0);
+    }
+    assert_eq!(stages.last().expect("sort stage")["code"], "sort");
+    assert_eq!(summary["reads_seen"], 1);
+    assert_eq!(summary["reads_rejected"], 1);
+    assert_eq!(summary["reads_emitted"], 0);
+    assert_eq!(summary["transform_breakdown"], serde_json::json!([]));
+}
+
+#[test]
+fn stage_summary_registers_an_empty_passthrough_plan() {
+    let fixture = b"@read\nACGT\n+\nIIII\n";
+    let (summary, output) = run_stage_summary(fixture, &["--passthrough"]);
+    assert_eq!(output, fixture);
+    assert_eq!(drained_stages(&summary).len(), 0);
+    assert_eq!(summary["reads_seen"], 1);
+    assert_eq!(summary["reads_emitted"], 1);
+}
+
 #[test]
 fn selection_options_require_indexes_and_conflict_with_passthrough() {
     let configured = nuclease()

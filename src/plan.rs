@@ -1,12 +1,14 @@
 //! Logical authoring and execution substrate for streaming preprocessing plans.
 
+use std::sync::Arc;
+
 use bumpalo::Bump;
 
 use crate::{
     control::RunControl,
     error::{InternalError, Result},
-    observer::RunObserver,
-    record::{RecordPair, RecordView},
+    observer::{RunObserver, StageId, StageSummary},
+    record::{RecordCounts, RecordPair, RecordView},
 };
 
 /// Policy for handling paired reads when exactly one mate survives per-read execution.
@@ -61,6 +63,8 @@ pub(crate) trait RejectionReason: std::fmt::Debug + Send + Sync + 'static {
 
 /// Contract for zero-copy read filtering operations.
 pub(crate) trait ReadFilter: Send + 'static {
+    /// Stable operation code, distinct from rejection reason codes.
+    fn code(&self) -> &'static str;
     /// Typed rejection reason returned when this filter rejects a record.
     type Reason: RejectionReason;
 
@@ -93,8 +97,12 @@ pub(crate) trait ReadTransform: Send + Sync + 'static {
     /// Stable machine-readable transform code suitable for aggregation.
     fn code(&self) -> &'static str;
 
-    /// Apply the transform and return the resulting record view.
-    fn apply<'a>(&self, record: RecordView<'a>, arena: &'a TransformArena) -> TransformResult<'a>;
+    /// Apply the transform, propagating execution errors rather than scientific rejections.
+    fn apply<'a>(
+        &self,
+        record: RecordView<'a>,
+        arena: &'a TransformArena,
+    ) -> Result<TransformResult<'a>>;
 }
 
 /// Active execution unit carried between plan steps.
@@ -113,13 +121,26 @@ impl<'record> From<RecordPair<'record>> for ActiveUnit<'record> {
 }
 
 impl<'record> ActiveUnit<'record> {
-    fn map_records(self, mut map: impl FnMut(RecordView<'record>) -> RecordView<'record>) -> Self {
+    fn counts(self) -> Result<RecordCounts> {
         match self {
-            Self::Single(record) => Self::Single(map(record)),
+            Self::Single(record) => RecordCounts::single(record.sequence().len()),
             Self::Pair(pair) => {
-                let left = map(pair.left());
-                let right = map(pair.right());
-                Self::Pair(pair.with_records(left, right))
+                RecordCounts::pair(pair.left().sequence().len(), pair.right().sequence().len())
+            }
+        }
+    }
+
+    fn try_map_records(
+        self,
+        mut map: impl FnMut(RecordView<'record>) -> Result<RecordView<'record>>,
+    ) -> Result<Self> {
+        match self {
+            Self::Single(record) => Ok(Self::Single(map(record)?)),
+            Self::Pair(pair) => {
+                let left = map(pair.left())?;
+                let right = map(pair.right())?;
+
+                Ok(Self::Pair(pair.with_records(left, right)))
             }
         }
     }
@@ -134,6 +155,16 @@ pub(crate) enum EmittedUnit<'a> {
     Single(RecordView<'a>),
     /// Emit a paired record group.
     Pair(RecordPair<'a>),
+}
+
+impl EmittedUnit<'_> {
+    fn counts(self) -> Result<RecordCounts> {
+        match self {
+            Self::None => Ok(RecordCounts::default()),
+            Self::Single(record) => ActiveUnit::Single(record).counts(),
+            Self::Pair(pair) => ActiveUnit::Pair(pair).counts(),
+        }
+    }
 }
 
 /// Result of a pair-aware transform.
@@ -238,6 +269,8 @@ impl StepContext<'_, '_> {
 
 /// Internal step stored by executable plans.
 pub(crate) trait ExecutionStep: Send {
+    /// Stable operation code.
+    fn code(&self) -> &'static str;
     /// Apply this step to an active execution unit.
     fn apply<'a>(
         &mut self,
@@ -298,6 +331,10 @@ impl<F> ExecutionStep for FilterStep<F>
 where
     F: ReadFilter,
 {
+    fn code(&self) -> &'static str {
+        self.0.code()
+    }
+
     fn apply<'a>(
         &mut self,
         unit: ActiveUnit<'a>,
@@ -372,6 +409,10 @@ impl<T> ExecutionStep for TransformStep<T>
 where
     T: ReadTransform,
 {
+    fn code(&self) -> &'static str {
+        self.0.code()
+    }
+
     fn apply<'a>(
         &mut self,
         unit: ActiveUnit<'a>,
@@ -379,14 +420,14 @@ where
     ) -> Result<StepOutcome<'a>> {
         let code = self.0.code();
         let mut map_one = |record| {
-            let result = self.0.apply(record, context.arena);
+            let result = self.0.apply(record, context.arena)?;
             if result.applied {
                 context.record_transform(code);
             }
-            result.record
+            Ok(result.record)
         };
 
-        Ok(StepOutcome::Continue(unit.map_records(&mut map_one)))
+        Ok(StepOutcome::Continue(unit.try_map_records(&mut map_one)?))
     }
 }
 
@@ -397,6 +438,10 @@ impl<T> ExecutionStep for PairTransformStep<T>
 where
     T: PairTransform,
 {
+    fn code(&self) -> &'static str {
+        self.0.code()
+    }
+
     fn apply<'a>(
         &mut self,
         unit: ActiveUnit<'a>,
@@ -509,11 +554,26 @@ impl BuildPlan for Plan {
         let mut plan = ExecutablePlan::new(self.policy);
         let mut tail = &mut plan;
 
-        for group in self.definitions.chunk_by(|left, right| {
-            matches!(left, LogicalPlanItem::PerUnit(_))
-                && matches!(right, LogicalPlanItem::PerUnit(_))
-        }) {
-            tail = tail.prepare_group(group)?;
+        for (index, definition) in self.definitions.iter().enumerate() {
+            let id = StageId::new(index);
+
+            match definition {
+                LogicalPlanItem::PerUnit(definition) => {
+                    tail.steps.push(PreparedStep {
+                        id,
+                        worker: definition.prepare()?,
+                    });
+                }
+                LogicalPlanItem::ReadSet(definition) => {
+                    let boundary = tail.boundary.insert(Box::new(ReadSetStage {
+                        id,
+                        worker: definition.prepare()?,
+                        downstream: ExecutablePlan::new(tail.policy),
+                    }));
+
+                    tail = &mut boundary.downstream;
+                }
+            }
         }
 
         Ok(plan)
@@ -561,9 +621,16 @@ pub(crate) trait UnitOutput {
 /// Execute borrowed units through a plan and finish its deferred work.
 ///
 /// Implementations must consume output views synchronously and own any input retained between
-/// calls. An execution error permanently prevents further work, including semantic finishing.
+/// calls. Observer-association errors occur before execution and permit correcting the caller.
+/// Once execution starts, an error permanently prevents further work, including semantic finishing.
 /// Dropping a plan releases resources without emitting buffered units.
 pub(crate) trait Execute {
+    /// Bind this execution to an observer once before reading input.
+    /// Built-in plans initialize stage observations; custom executors may leave them unavailable.
+    fn bind(&mut self, _observer: &mut RunObserver) -> Result<()> {
+        Ok(())
+    }
+
     /// Execute one unit, synchronously delivering zero or more completed outcomes.
     fn execute(
         &mut self,
@@ -603,17 +670,23 @@ pub(crate) trait Execute {
 
 /// The built-in executable plan, owning ordinary steps, scratch, and set boundaries.
 pub(crate) struct ExecutablePlan {
-    steps: Vec<Box<dyn ExecutionStep>>,
+    steps: Vec<PreparedStep>,
     arena: TransformArena,
     policy: OrphanPolicy,
     failed: bool,
     control: RunControl,
     boundary: Option<Box<ReadSetStage>>,
+    observer_id: Option<Arc<()>>,
+}
+
+struct PreparedStep {
+    id: StageId,
+    worker: Box<dyn ExecutionStep>,
 }
 
 struct ReadSetStage {
+    id: StageId,
     worker: Box<dyn ReadSetTransform>,
-    stats: ReadSetStats,
     downstream: ExecutablePlan,
 }
 
@@ -626,6 +699,7 @@ impl ExecutablePlan {
             failed: false,
             control: RunControl::default(),
             boundary: None,
+            observer_id: None,
         }
     }
 
@@ -646,34 +720,6 @@ impl ExecutablePlan {
         self
     }
 
-    fn prepare_group(&mut self, definitions: &[LogicalPlanItem]) -> Result<&mut Self> {
-        if matches!(definitions.first(), Some(LogicalPlanItem::PerUnit(_))) {
-            self.steps.reserve_exact(definitions.len());
-        }
-
-        let mut tail = self;
-
-        for definition in definitions {
-            match definition {
-                LogicalPlanItem::PerUnit(definition) => {
-                    tail.steps.push(definition.prepare()?);
-                }
-
-                LogicalPlanItem::ReadSet(definition) => {
-                    let boundary = tail.boundary.insert(Box::new(ReadSetStage {
-                        worker: definition.prepare()?,
-                        stats: ReadSetStats::default(),
-                        downstream: Self::new(tail.policy),
-                    }));
-
-                    tail = &mut boundary.downstream;
-                }
-            }
-        }
-
-        Ok(tail)
-    }
-
     fn ensure_healthy(&self) -> Result<()> {
         if self.failed {
             return Err(InternalError::PlanInvariant {
@@ -683,10 +729,109 @@ impl ExecutablePlan {
         }
         Ok(())
     }
+
+    fn ensure_observer(&self, observer: &RunObserver) -> Result<()> {
+        let observer_id =
+            self.observer_id
+                .as_ref()
+                .ok_or_else(|| InternalError::PlanInvariant {
+                    detail:
+                        "cannot execute an uninitialized plan: call bind before processing input"
+                            .to_owned(),
+                })?;
+
+        observer.check_plan(observer_id)
+    }
 }
 
 impl Execute for ExecutablePlan {
+    fn bind(&mut self, observer: &mut RunObserver) -> Result<()> {
+        self.ensure_healthy()?;
+
+        if self.observer_id.is_some() {
+            return Err(InternalError::PlanInvariant {
+                detail: "cannot initialize this execution twice: build a fresh execution for another run"
+                    .to_owned(),
+            }.into());
+        }
+
+        let mut stages = Vec::new();
+        let mut tail = &*self;
+
+        loop {
+            stages.extend(
+                tail.steps
+                    .iter()
+                    .map(|step| StageSummary::new(step.id, step.worker.code())),
+            );
+
+            let Some(boundary) = &tail.boundary else {
+                break;
+            };
+
+            stages.push(StageSummary::new(boundary.id, boundary.worker.code()));
+            tail = &boundary.downstream;
+        }
+
+        self.observer_id = Some(observer.start_plan(stages)?);
+        Ok(())
+    }
     fn execute(
+        &mut self,
+        unit: ActiveUnit<'_>,
+        observer: &mut RunObserver,
+        output: &mut dyn UnitOutput,
+    ) -> Result<()> {
+        self.ensure_healthy()?;
+        self.ensure_observer(observer)?;
+        self.execute_bound(unit, observer, output)
+    }
+
+    fn finish(
+        mut self,
+        observer: &mut RunObserver,
+        output: &mut dyn UnitOutput,
+    ) -> Result<Vec<ReadSetStats>> {
+        self.ensure_healthy()?;
+        self.ensure_observer(observer)?;
+        let mut counts = Vec::new();
+        loop {
+            self.ensure_healthy()?;
+            self.failed = true;
+            self.control.check()?;
+
+            let Some(boundary) = self.boundary.take() else {
+                observer.mark_drained()?;
+                return Ok(counts);
+            };
+            let ReadSetStage {
+                id,
+                worker,
+                mut downstream,
+            } = *boundary;
+            let mut sink = ReadSetOutput {
+                stage: id,
+                downstream: &mut downstream,
+                observer,
+                output,
+            };
+            worker.finish(&mut sink, &self.control)?;
+            self.control.check()?;
+
+            let stage = observer.stage(id)?;
+            counts.push(ReadSetStats {
+                ingested: stage.entered().units(),
+                ingested_reads: stage.entered().records(),
+                emitted: stage.emitted().units(),
+                emitted_reads: stage.emitted().records(),
+            });
+            self = downstream;
+        }
+    }
+}
+
+impl ExecutablePlan {
+    fn execute_bound(
         &mut self,
         unit: ActiveUnit<'_>,
         observer: &mut RunObserver,
@@ -707,9 +852,16 @@ impl Execute for ExecutablePlan {
         for step in &mut self.steps {
             self.control.check()?;
 
-            match step.apply(unit, &mut context)? {
-                StepOutcome::Continue(next) => unit = next,
+            context.observer.stage_entered(step.id, unit.counts()?)?;
+            match step.worker.apply(unit, &mut context)? {
+                StepOutcome::Continue(next) => {
+                    context.observer.stage_emitted(step.id, next.counts()?)?;
+                    unit = next;
+                }
                 StepOutcome::Stop(outcome) => {
+                    context
+                        .observer
+                        .stage_emitted(step.id, outcome.emitted_unit().counts()?)?;
                     self.control.check()?;
                     output.write_outcome(&outcome, context.observer)?;
                     self.failed = false;
@@ -721,34 +873,15 @@ impl Execute for ExecutablePlan {
         self.control.check()?;
 
         if let Some(stage) = &mut self.boundary {
+            context.observer.stage_entered(stage.id, unit.counts()?)?;
             let mut sink = ReadSetOutput {
+                stage: stage.id,
                 downstream: &mut stage.downstream,
-                emitted: &mut stage.stats.emitted,
-                emitted_reads: &mut stage.stats.emitted_reads,
                 observer: context.observer,
                 output,
             };
-            let reads = match &unit {
-                ActiveUnit::Single(_) => 1,
-                ActiveUnit::Pair(_) => 2,
-            };
             stage.worker.ingest(unit, &mut sink)?;
             self.control.check()?;
-
-            let overflow = || InternalError::PlanInvariant {
-                detail: format!(
-                    "read-set transform `{}` ingestion count overflow",
-                    stage.worker.code()
-                ),
-            };
-            let ingested = stage.stats.ingested.checked_add(1).ok_or_else(overflow)?;
-            let ingested_reads = stage
-                .stats
-                .ingested_reads
-                .checked_add(reads)
-                .ok_or_else(overflow)?;
-            stage.stats.ingested = ingested;
-            stage.stats.ingested_reads = ingested_reads;
         } else {
             let emitted = match unit {
                 ActiveUnit::Single(record) => EmittedUnit::Single(record),
@@ -759,65 +892,21 @@ impl Execute for ExecutablePlan {
         self.failed = false;
         Ok(())
     }
-
-    fn finish(
-        mut self,
-        observer: &mut RunObserver,
-        output: &mut dyn UnitOutput,
-    ) -> Result<Vec<ReadSetStats>> {
-        let mut counts = Vec::new();
-        loop {
-            self.ensure_healthy()?;
-            self.failed = true;
-            self.control.check()?;
-
-            let Some(boundary) = self.boundary.take() else {
-                return Ok(counts);
-            };
-            let ReadSetStage {
-                worker,
-                mut stats,
-                mut downstream,
-            } = *boundary;
-            let mut sink = ReadSetOutput {
-                downstream: &mut downstream,
-                emitted: &mut stats.emitted,
-                emitted_reads: &mut stats.emitted_reads,
-                observer,
-                output,
-            };
-            worker.finish(&mut sink, &self.control)?;
-            self.control.check()?;
-
-            counts.push(stats);
-            self = downstream;
-        }
-    }
 }
 
 /// Counts a worker's emissions before executing its downstream continuation.
 struct ReadSetOutput<'a> {
+    stage: StageId,
     downstream: &'a mut ExecutablePlan,
-    emitted: &'a mut u64,
-    emitted_reads: &'a mut u64,
     observer: &'a mut RunObserver,
     output: &'a mut dyn UnitOutput,
 }
 
 impl ActiveUnitSink for ReadSetOutput<'_> {
     fn emit_unit(&mut self, unit: ActiveUnit<'_>) -> Result<()> {
-        let reads = match &unit {
-            ActiveUnit::Single(_) => 1,
-            ActiveUnit::Pair(_) => 2,
-        };
-        let overflow = || InternalError::PlanInvariant {
-            detail: "read-set emission count overflow".to_owned(),
-        };
-        let emitted = self.emitted.checked_add(1).ok_or_else(overflow)?;
-        let emitted_reads = self.emitted_reads.checked_add(reads).ok_or_else(overflow)?;
-        *self.emitted = emitted;
-        *self.emitted_reads = emitted_reads;
-        self.downstream.execute(unit, self.observer, self.output)
+        self.observer.stage_emitted(self.stage, unit.counts()?)?;
+        self.downstream
+            .execute_bound(unit, self.observer, self.output)
     }
 }
 
@@ -832,18 +921,18 @@ impl Drop for ExecutablePlan {
 
 #[cfg(test)]
 mod tests {
-    use super::RunControl;
     use super::{
         ActiveUnitSink, BuildPlan, ExecutablePlan, Execute, ExecutionOutcome, FilterStep,
         OrphanPolicy, PairRelation, Plan, PrepareExecutionStep, ReadFilter, ReadSetTransform,
-        ReadTransform, RecordPair, RejectionReason, TransformArena, TransformResult, TransformStep,
-        UnitOutput,
+        ReadTransform, RecordPair, RejectionReason, RunControl, TransformArena, TransformResult,
+        TransformStep, UnitOutput,
     };
     use crate::{
         error::{InternalError, RunError},
         filter::MinLengthFilter,
-        observer::RunObserver,
-        record::RecordView,
+        observer::{RunObserver, StageId},
+        quality::QualityTrim,
+        record::{RecordCounts, RecordView},
     };
     use color_eyre::eyre::Result;
     use std::{
@@ -868,6 +957,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn transform_errors_preserve_entries_without_emitting_or_counting_rejections()
+    -> crate::error::Result<()> {
+        let mut plan = Plan::new().step(QualityTrim::new(20)).build()?;
+        let mut observer = RunObserver::new("transform failure test".to_owned());
+        plan.bind(&mut observer)?;
+        let outputs = Cell::new(0);
+        let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+            outputs.set(outputs.get() + 1);
+            Ok(())
+        };
+
+        let error = plan
+            .execute(
+                super::ActiveUnit::Single(RecordView::new(b"malformed", b"ACGT", b"I")),
+                &mut observer,
+                &mut output,
+            )
+            .expect_err("a transform must propagate unequal record lengths as an execution error");
+        assert!(matches!(
+            error,
+            RunError::Internal(InternalError::ReplacementLength {
+                sequence_len: 4,
+                quality_len: 1,
+                ..
+            })
+        ));
+        assert_eq!(outputs.get(), 0);
+        assert_eq!(observer.reads_rejected, 0);
+        assert!(observer.transform_counts.is_empty());
+        let stage = observer.stage(StageId::new(0))?;
+        assert_eq!(stage.entered(), RecordCounts::single(4)?);
+        assert_eq!(stage.emitted(), RecordCounts::default());
+        assert!(plan.finish(&mut observer, &mut output).is_err());
+        assert!(
+            !observer
+                .plan()
+                .expect("failed execution must retain its initialized observations")
+                .drained()
+        );
+
+        Ok(())
+    }
+
     #[derive(Debug)]
     struct TooShort;
 
@@ -888,6 +1021,10 @@ mod tests {
     }
 
     impl ReadFilter for MinLength {
+        fn code(&self) -> &'static str {
+            "min_length"
+        }
+
         type Reason = TooShort;
 
         fn evaluate(&mut self, record: &RecordView<'_>) -> Result<(), Self::Reason> {
@@ -924,16 +1061,14 @@ mod tests {
             &self,
             record: RecordView<'a>,
             _arena: &'a TransformArena,
-        ) -> TransformResult<'a> {
-            TransformResult {
-                record: record
-                    .with_sequence_and_quality(
-                        &record.sequence()[self.amount..],
-                        &record.quality()[self.amount..],
-                    )
-                    .expect("trim prefix should preserve equal sequence and quality lengths"),
+        ) -> crate::error::Result<TransformResult<'a>> {
+            Ok(TransformResult {
+                record: record.with_sequence_and_quality(
+                    &record.sequence()[self.amount..],
+                    &record.quality()[self.amount..],
+                )?,
                 applied: true,
-            }
+            })
         }
     }
 
@@ -992,6 +1127,10 @@ mod tests {
         }
     }
     impl super::ExecutionStep for TrackedWorker {
+        fn code(&self) -> &'static str {
+            "tracked_worker"
+        }
+
         fn apply<'a>(
             &mut self,
             unit: super::ActiveUnit<'a>,
@@ -1092,6 +1231,9 @@ mod tests {
 
         for execution in [&mut first, &mut second] {
             let mut observer = RunObserver::new("test".to_owned());
+            execution
+                .bind(&mut observer)
+                .expect("a fresh execution should initialize an unused observer");
             let calls = Cell::new(0);
             execution
                 .execute(
@@ -1149,6 +1291,8 @@ mod tests {
             .build()
             .expect("prepare");
         let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let mut terminal = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
         plan.execute(
             super::ActiveUnit::Single(record(b"ACGT")),
@@ -1175,6 +1319,8 @@ mod tests {
             .expect("filter should prepare");
 
         let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let calls = Cell::new(0);
         plan.execute(
             super::ActiveUnit::Single(record(b"ACGT")),
@@ -1199,6 +1345,8 @@ mod tests {
             .expect("transform should prepare");
 
         let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let calls = Cell::new(0);
         plan.execute(
             super::ActiveUnit::Single(record(b"ACGT")),
@@ -1229,6 +1377,8 @@ mod tests {
             .expect("filter should prepare");
 
         let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let calls = Cell::new(0);
         plan.execute(
             super::ActiveUnit::Pair(pair(b"ACGTAC", b"ACGT")),
@@ -1255,6 +1405,8 @@ mod tests {
             .expect("filter should prepare");
 
         let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let calls = Cell::new(0);
         plan.execute(
             super::ActiveUnit::Pair(pair(b"ACGTAC", b"ACGT")),
@@ -1286,6 +1438,8 @@ mod tests {
                     .build()
                     .expect("prepare");
                 let mut observer = RunObserver::new("test".to_owned());
+                plan.bind(&mut observer)
+                    .expect("a fresh execution should initialize an unused observer");
 
                 let calls = Cell::new(0);
                 plan.execute(
@@ -1384,6 +1538,8 @@ mod tests {
             .expect("prepare");
 
         let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let calls = Cell::new(0);
         plan.execute(
             super::ActiveUnit::Pair(pair(b"ACGT", b"ACGTAC")),
@@ -1410,6 +1566,8 @@ mod tests {
             let mut plan = recipe.build().expect("prepare");
 
             let mut observer = RunObserver::new("test".to_owned());
+            plan.bind(&mut observer)
+                .expect("a fresh execution should initialize an unused observer");
             let unit = if single {
                 super::ActiveUnit::Single(record(b"ACGT"))
             } else {
@@ -1439,6 +1597,10 @@ mod tests {
     struct AtomicFilter(bool);
 
     impl ReadFilter for AtomicFilter {
+        fn code(&self) -> &'static str {
+            "atomic_filter"
+        }
+
         type Reason = TooShort;
 
         fn evaluate(&mut self, _record: &RecordView<'_>) -> Result<(), Self::Reason> {
@@ -1467,6 +1629,8 @@ mod tests {
                 .expect("prepare");
 
             let mut observer = RunObserver::new("test".to_owned());
+            plan.bind(&mut observer)
+                .expect("a fresh execution should initialize an unused observer");
             let calls = Cell::new(0);
             plan.execute(
                 super::ActiveUnit::Pair(pair(b"ACGTAC", b"ACGT")),
@@ -1497,6 +1661,8 @@ mod tests {
                 .expect("prepare");
 
             let mut observer = RunObserver::new("test".to_owned());
+            plan.bind(&mut observer)
+                .expect("a fresh execution should initialize an unused observer");
             let calls = Cell::new(0);
             plan.execute(
                 super::ActiveUnit::Pair(pair(b"ACGTAC", b"ACGT")),
@@ -1518,27 +1684,37 @@ mod tests {
         }
     }
 
-    struct StatefulFilter(Cell<usize>);
+    struct FirstRecordOnly {
+        seen_record: Cell<bool>,
+    }
 
-    impl ReadFilter for StatefulFilter {
+    impl ReadFilter for FirstRecordOnly {
+        fn code(&self) -> &'static str {
+            "first_record_only"
+        }
+
         type Reason = TooShort;
         fn evaluate(&mut self, _record: &RecordView<'_>) -> Result<(), Self::Reason> {
-            let count = self.0.get();
-            self.0.set(count + 1);
-            if count == 0 { Ok(()) } else { Err(TooShort) }
+            if self.seen_record.replace(true) {
+                Err(TooShort)
+            } else {
+                Ok(())
+            }
         }
     }
 
-    struct StatefulDefinition;
-    impl PrepareExecutionStep for StatefulDefinition {
+    struct FirstRecordOnlyDefinition;
+    impl PrepareExecutionStep for FirstRecordOnlyDefinition {
         fn prepare(&self) -> crate::error::Result<Box<dyn super::ExecutionStep>> {
-            Ok(Box::new(FilterStep(StatefulFilter(Cell::new(0)))))
+            Ok(Box::new(FilterStep(FirstRecordOnly {
+                seen_record: Cell::new(false),
+            })))
         }
     }
 
     #[test]
     fn prepared_non_sync_workers_have_independent_state_and_accept_borrowed_records() {
-        let recipe = Plan::new().step(StatefulDefinition);
+        let recipe = Plan::new().step(FirstRecordOnlyDefinition);
         let mut first = recipe.build().expect("prepare");
         let mut second = recipe.build().expect("prepare");
         let sequence = Vec::from(&b"ACGT"[..]);
@@ -1546,6 +1722,8 @@ mod tests {
         let record = RecordView::new(b"read", &sequence, &quality);
         for plan in [&mut first, &mut second] {
             let mut observer = RunObserver::new("test".to_owned());
+            plan.bind(&mut observer)
+                .expect("a fresh execution should initialize an unused observer");
 
             for expected in [1, 0] {
                 let calls = Cell::new(0);
@@ -1614,6 +1792,10 @@ mod tests {
 
     // Deliberately inherit execute_batch: the default must support non-built-in executors.
     impl Execute for AlternateExecutor {
+        fn bind(&mut self, observer: &mut RunObserver) -> crate::error::Result<()> {
+            self.inner.bind(observer)
+        }
+
         fn execute(
             &mut self,
             unit: super::ActiveUnit<'_>,
@@ -1639,6 +1821,8 @@ mod tests {
         let mut plan = AlternateBuilder(Plan::new()).build().expect("build");
         let finishes = Arc::clone(&plan.finishes);
         let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| {
             panic!("an empty batch must not produce outcomes")
         };
@@ -1660,6 +1844,8 @@ mod tests {
             .expect("blanket filter extension builds a custom executor");
         let finishes = Arc::clone(&plan.finishes);
         let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let callbacks = Cell::new(0);
         let mut output = |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
             match callbacks.get() {
@@ -1711,6 +1897,8 @@ mod tests {
             .build()
             .expect("build");
         let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let callbacks = Cell::new(0);
         let mut output = |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
             let expected = match callbacks.get() {
@@ -1760,6 +1948,8 @@ mod tests {
             .build()
             .expect("build");
         let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let callbacks = Cell::new(0);
         let mut output = |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
             assert_eq!(
@@ -1861,16 +2051,14 @@ mod tests {
             &self,
             record: RecordView<'a>,
             arena: &'a TransformArena,
-        ) -> TransformResult<'a> {
-            TransformResult {
-                record: record
-                    .with_sequence_and_quality(
-                        arena.alloc_slice_copy(record.sequence()),
-                        arena.alloc_slice_copy(record.quality()),
-                    )
-                    .expect("same lengths"),
+        ) -> crate::error::Result<TransformResult<'a>> {
+            Ok(TransformResult {
+                record: record.with_sequence_and_quality(
+                    arena.alloc_slice_copy(record.sequence()),
+                    arena.alloc_slice_copy(record.quality()),
+                )?,
                 applied: true,
-            }
+            })
         }
     }
     impl PrepareExecutionStep for ArenaCopy {
@@ -1897,6 +2085,8 @@ mod tests {
             for _ in 0..2 {
                 let mut plan = recipe.build().expect("prepare");
                 let mut observer = RunObserver::new("test".to_owned());
+                plan.bind(&mut observer)
+                    .expect("a fresh execution should initialize an unused observer");
                 let mut emitted = Vec::new();
                 let mut terminal = |outcome: &ExecutionOutcome<'_>, observer: &mut RunObserver| {
                     for record in outcome.emitted() {
@@ -1928,7 +2118,24 @@ mod tests {
                 )
                 .expect("third");
                 assert_eq!(observer.reads_emitted, 1);
+                let partial = observer
+                    .plan()
+                    .expect("the initialized observer should retain its plan summary");
+                assert!(!partial.drained());
+                let buffered = partial
+                    .stages()
+                    .iter()
+                    .find(|stage| stage.code() == "buffer")
+                    .expect("buffer stage");
+                assert_eq!(buffered.entered().units(), 3);
+                assert_eq!(buffered.emitted().units(), 2);
                 let stats = plan.finish(&mut observer, &mut terminal).expect("finish");
+                assert!(
+                    observer
+                        .plan()
+                        .expect("the initialized observer should retain its plan summary")
+                        .drained()
+                );
                 assert_eq!(
                     stats,
                     vec![
@@ -1963,6 +2170,8 @@ mod tests {
             .build()
             .expect("prepare");
         let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let mut rejections = 0;
         let mut terminal = |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
             rejections += outcome.rejection_count();
@@ -1989,6 +2198,8 @@ mod tests {
             .build()
             .expect("prepare");
         let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let mut terminal =
             |_: &ExecutionOutcome<'_>, _: &mut RunObserver| -> crate::error::Result<()> {
                 Err(InternalError::PlanInvariant {
@@ -2046,12 +2257,14 @@ mod tests {
     #[test]
     fn read_set_finish_failure_does_not_finish_downstream() {
         let finishes = Arc::new(AtomicUsize::new(0));
-        let plan = Plan::new()
+        let mut plan = Plan::new()
             .read_set_transform(FailingFinish)
             .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
             .build()
             .expect("prepare");
         let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let mut terminal = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
         assert!(plan.finish(&mut observer, &mut terminal).is_err());
         assert_eq!(finishes.load(Ordering::SeqCst), 0);
@@ -2064,6 +2277,8 @@ mod tests {
             .build()
             .expect("prepare");
         let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let mut seen = None;
         let mut terminal = |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
             seen = Some((outcome.rejection_count(), outcome.emitted().count()));
@@ -2115,6 +2330,8 @@ mod tests {
             .build()
             .expect("prepare");
         let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
         plan.execute(
             super::ActiveUnit::Single(record(b"ACGTAC")),
@@ -2151,6 +2368,427 @@ mod tests {
     }
 
     #[test]
+    fn stage_accounting_tracks_logical_order_and_drain() {
+        let mut plan = Plan::new()
+            .step(MinLength::new(4))
+            .read_set_transform(ForwardSet)
+            .step(MinLength::new(4))
+            .build()
+            .expect("prepare");
+        let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
+        let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
+
+        plan.execute(
+            super::ActiveUnit::Pair(pair(b"ACGT", b"ACGTAC")),
+            &mut observer,
+            &mut output,
+        )
+        .expect("execute");
+        plan.finish(&mut observer, &mut output).expect("finish");
+
+        let summary = observer.plan().expect("stage accounting");
+        assert!(summary.drained());
+        assert_eq!(
+            summary
+                .stages()
+                .iter()
+                .map(|stage| (stage.index(), stage.code()))
+                .collect::<Vec<_>>(),
+            [(0, "min_length"), (1, "forward"), (2, "min_length")]
+        );
+        for stage in summary.stages() {
+            assert_eq!(stage.entered(), RecordCounts::for_test(1, 2, 10));
+            assert_eq!(stage.emitted(), stage.entered());
+        }
+    }
+
+    #[test]
+    fn observer_initialization_rejects_reuse_and_wrong_observer() -> crate::error::Result<()> {
+        let mut first = Plan::new().step(MinLength::new(1)).build()?;
+        let mut second = Plan::new().build()?;
+        let mut observer = RunObserver::new("first".to_owned());
+        let mut wrong = RunObserver::new("wrong".to_owned());
+        let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
+        first
+            .bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
+        assert!(first.bind(&mut observer).is_err());
+        assert!(first.bind(&mut wrong).is_err());
+        assert!(second.bind(&mut observer).is_err());
+        assert!(
+            first
+                .execute(
+                    super::ActiveUnit::Single(record(b"AC")),
+                    &mut wrong,
+                    &mut output
+                )
+                .is_err()
+        );
+        first
+            .execute(
+                super::ActiveUnit::Single(record(b"AC")),
+                &mut observer,
+                &mut output,
+            )
+            .expect("association errors before execution must not poison the plan");
+        first.finish(&mut observer, &mut output)?;
+        assert!(
+            observer
+                .plan()
+                .expect("the initialized observer should retain its plan summary")
+                .drained()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn structural_overflow_is_atomic_and_never_invokes_worker() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut plan = Plan::new()
+            .read_set_transform(CountingForward(Arc::clone(&calls)))
+            .build()
+            .expect("build");
+        let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
+        observer
+            .set_stage_counts_for_test(
+                StageId::new(0),
+                RecordCounts::for_test(0, 0, u64::MAX),
+                RecordCounts::default(),
+            )
+            .expect("the initialized first stage should accept overflow-test counts");
+        let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
+        assert!(
+            plan.execute(
+                super::ActiveUnit::Single(record(b"AC")),
+                &mut observer,
+                &mut output
+            )
+            .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let summary = observer
+            .plan()
+            .expect("the initialized observer should retain its plan summary");
+        assert!(!summary.drained());
+        assert_eq!(
+            summary.stages()[0].entered(),
+            RecordCounts::for_test(0, 0, u64::MAX)
+        );
+    }
+
+    struct ExpandingSet;
+
+    impl PrepareExecutionStep<dyn ReadSetTransform> for ExpandingSet {
+        fn prepare(&self) -> crate::error::Result<Box<dyn ReadSetTransform>> {
+            Ok(Box::new(Self))
+        }
+    }
+
+    impl ReadSetTransform for ExpandingSet {
+        fn code(&self) -> &'static str {
+            "expanding"
+        }
+
+        fn ingest(
+            &mut self,
+            unit: super::ActiveUnit<'_>,
+            sink: &mut dyn ActiveUnitSink,
+        ) -> crate::error::Result<()> {
+            for _ in 0..10 {
+                sink.emit_unit(unit)?;
+            }
+            Ok(())
+        }
+
+        fn finish(
+            self: Box<Self>,
+            sink: &mut dyn ActiveUnitSink,
+            _: &RunControl,
+        ) -> crate::error::Result<()> {
+            sink.emit_unit(super::ActiveUnit::Single(record(b"AC")))
+        }
+    }
+
+    #[test]
+    fn expansion_and_zero_input_finish_are_accounted_without_author_reporting() {
+        for inputs in [0, 100] {
+            let mut plan = Plan::new()
+                .read_set_transform(ExpandingSet)
+                .step(MinLength::new(1))
+                .build()
+                .expect("build");
+            let mut observer = RunObserver::new("test".to_owned());
+            let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
+            plan.bind(&mut observer)
+                .expect("a fresh execution should initialize an unused observer");
+            for _ in 0..inputs {
+                plan.execute(
+                    super::ActiveUnit::Single(record(b"AC")),
+                    &mut observer,
+                    &mut output,
+                )
+                .expect("execute");
+            }
+            let stats = plan.finish(&mut observer, &mut output).expect("finish");
+            let summary = observer
+                .plan()
+                .expect("the initialized observer should retain its plan summary");
+            assert!(summary.drained());
+            assert_eq!(summary.stages()[0].entered().units(), inputs);
+            assert_eq!(summary.stages()[0].emitted().units(), inputs * 10 + 1);
+            assert_eq!(summary.stages()[1].entered(), summary.stages()[0].emitted());
+            assert_eq!(stats[0].emitted, inputs * 10 + 1);
+        }
+    }
+
+    struct StopWithUnit;
+
+    impl PrepareExecutionStep for StopWithUnit {
+        fn prepare(&self) -> crate::error::Result<Box<dyn super::ExecutionStep>> {
+            Ok(Box::new(Self))
+        }
+    }
+
+    impl super::ExecutionStep for StopWithUnit {
+        fn code(&self) -> &'static str {
+            "stop_with_unit"
+        }
+
+        fn apply<'a>(
+            &mut self,
+            unit: super::ActiveUnit<'a>,
+            context: &mut super::StepContext<'a, '_>,
+        ) -> crate::error::Result<super::StepOutcome<'a>> {
+            let emitted = match unit {
+                super::ActiveUnit::Single(record) => super::EmittedUnit::Single(record),
+                super::ActiveUnit::Pair(pair) => super::EmittedUnit::Pair(pair),
+            };
+            Ok(super::StepOutcome::Stop(context.outcome(emitted)))
+        }
+    }
+
+    #[test]
+    fn stop_with_payload_is_emitted_without_entering_next_stage() {
+        let mut plan = Plan::new()
+            .step(StopWithUnit)
+            .step(MinLength::new(1))
+            .build()
+            .expect("build");
+        let mut observer = RunObserver::new("test".to_owned());
+        let mut output = |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+            assert_eq!(outcome.emitted().count(), 1);
+            Ok(())
+        };
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
+        plan.execute(
+            super::ActiveUnit::Single(record(b"AC")),
+            &mut observer,
+            &mut output,
+        )
+        .expect("execute");
+        plan.finish(&mut observer, &mut output).expect("finish");
+        let summary = observer
+            .plan()
+            .expect("the initialized observer should retain its plan summary");
+        assert_eq!(summary.stages()[0].emitted().units(), 1);
+        assert_eq!(summary.stages()[1].entered().units(), 0);
+    }
+
+    struct PanicStep;
+
+    impl PrepareExecutionStep for PanicStep {
+        fn prepare(&self) -> crate::error::Result<Box<dyn super::ExecutionStep>> {
+            Ok(Box::new(Self))
+        }
+    }
+
+    impl super::ExecutionStep for PanicStep {
+        fn code(&self) -> &'static str {
+            "panic_step"
+        }
+
+        fn apply<'a>(
+            &mut self,
+            _: super::ActiveUnit<'a>,
+            _: &mut super::StepContext<'a, '_>,
+        ) -> crate::error::Result<super::StepOutcome<'a>> {
+            panic!("injected worker panic")
+        }
+    }
+
+    #[test]
+    fn worker_panic_keeps_entry_in_observer_after_plan_drop() -> crate::error::Result<()> {
+        let mut plan = Plan::new().step(PanicStep).build()?;
+        let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
+        let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            plan.execute(
+                super::ActiveUnit::Single(record(b"ACGT")),
+                &mut observer,
+                &mut output,
+            )
+        }));
+        assert!(result.is_err());
+        let before = observer
+            .plan()
+            .cloned()
+            .expect("the initialized observer should retain its plan summary");
+        let error = plan
+            .execute(
+                super::ActiveUnit::Single(record(b"ACGT")),
+                &mut observer,
+                &mut output,
+            )
+            .expect_err("panicked worker poisons the plan");
+        assert!(
+            matches!(error, RunError::Internal(InternalError::PlanInvariant { detail }) if detail == "execution already failed")
+        );
+        assert_eq!(observer.plan(), Some(&before));
+        drop(plan);
+        let summary = observer
+            .plan()
+            .expect("the initialized observer should retain its plan summary");
+        assert!(!summary.drained());
+        assert_eq!(summary.stages()[0].entered().bases(), 4);
+        assert_eq!(summary.stages()[0].emitted().units(), 0);
+        Ok(())
+    }
+
+    struct PanicAfterEmission;
+
+    impl PrepareExecutionStep<dyn ReadSetTransform> for PanicAfterEmission {
+        fn prepare(&self) -> crate::error::Result<Box<dyn ReadSetTransform>> {
+            Ok(Box::new(Self))
+        }
+    }
+
+    impl ReadSetTransform for PanicAfterEmission {
+        fn code(&self) -> &'static str {
+            "panic_after_emission"
+        }
+
+        fn ingest(
+            &mut self,
+            _: super::ActiveUnit<'_>,
+            _: &mut dyn ActiveUnitSink,
+        ) -> crate::error::Result<()> {
+            Ok(())
+        }
+
+        fn finish(
+            self: Box<Self>,
+            sink: &mut dyn ActiveUnitSink,
+            _: &RunControl,
+        ) -> crate::error::Result<()> {
+            sink.emit_unit(super::ActiveUnit::Single(record(b"ACGT")))?;
+            panic!("injected finish panic")
+        }
+    }
+
+    struct DropTrackedBuffer {
+        drops: Arc<AtomicUsize>,
+        finishes: Arc<AtomicUsize>,
+        held: Vec<Vec<u8>>,
+    }
+
+    impl Drop for DropTrackedBuffer {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl PrepareExecutionStep<dyn ReadSetTransform> for DropTrackedBuffer {
+        fn prepare(&self) -> crate::error::Result<Box<dyn ReadSetTransform>> {
+            Ok(Box::new(Self {
+                drops: Arc::clone(&self.drops),
+                finishes: Arc::clone(&self.finishes),
+                held: Vec::new(),
+            }))
+        }
+    }
+
+    impl ReadSetTransform for DropTrackedBuffer {
+        fn code(&self) -> &'static str {
+            "drop_tracked_buffer"
+        }
+
+        fn ingest(
+            &mut self,
+            unit: super::ActiveUnit<'_>,
+            _: &mut dyn ActiveUnitSink,
+        ) -> crate::error::Result<()> {
+            let super::ActiveUnit::Single(record) = unit else {
+                panic!("single expected")
+            };
+            self.held.push(record.sequence().to_vec());
+            Ok(())
+        }
+
+        fn finish(
+            self: Box<Self>,
+            _: &mut dyn ActiveUnitSink,
+            _: &RunControl,
+        ) -> crate::error::Result<()> {
+            self.finishes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn finish_panic_preserves_emission_and_drops_downstream_buffer() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let finishes = Arc::new(AtomicUsize::new(0));
+        let mut plan = Plan::new()
+            .read_set_transform(PanicAfterEmission)
+            .step(MinLength::new(1))
+            .read_set_transform(DropTrackedBuffer {
+                drops: Arc::clone(&drops),
+                finishes: Arc::clone(&finishes),
+                held: Vec::new(),
+            })
+            .build()
+            .expect("build");
+        let drops_before = drops.load(Ordering::SeqCst);
+        let mut observer = RunObserver::new("test".to_owned());
+        let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+            panic!("buffered unit must not be emitted")
+        };
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
+        plan.execute(
+            super::ActiveUnit::Single(record(b"ACGT")),
+            &mut observer,
+            &mut output,
+        )
+        .expect("ingest");
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            plan.finish(&mut observer, &mut output)
+        }));
+        assert!(result.is_err());
+        let summary = observer
+            .plan()
+            .expect("the initialized observer should retain its plan summary");
+        assert!(!summary.drained());
+        let population = RecordCounts::for_test(1, 1, 4);
+        assert_eq!(summary.stages()[0].entered(), population);
+        assert_eq!(summary.stages()[0].emitted(), population);
+        assert_eq!(summary.stages()[1].entered(), population);
+        assert_eq!(summary.stages()[1].emitted(), population);
+        assert_eq!(summary.stages()[2].entered(), population);
+        assert_eq!(summary.stages()[2].emitted(), RecordCounts::default());
+        assert_eq!(drops.load(Ordering::SeqCst), drops_before + 1);
+        assert_eq!(finishes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn orphan_rejection_survives_forward_and_buffer_boundaries() {
         let mut plan = Plan::new()
             .step(MinLength::new(6))
@@ -2160,6 +2798,8 @@ mod tests {
             .build()
             .expect("prepare");
         let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
         plan.execute(
             super::ActiveUnit::Pair(pair(b"ACGTAC", b"ACGT")),
@@ -2201,6 +2841,8 @@ mod tests {
         assert!(last.steps.is_empty() && last.boundary.is_none());
         let mut plan = plan;
         let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let mut seen = Vec::new();
         let mut output = |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
             seen.push((outcome.rejection_count(), outcome.emitted().count()));
@@ -2305,65 +2947,71 @@ mod tests {
 
     #[test]
     fn counter_overflow_poisoning_preserves_boundary_order() {
-        for (emission, reads_counter) in
-            [(false, false), (false, true), (true, false), (true, true)]
-        {
+        for (emission, field) in [
+            (false, 0),
+            (false, 1),
+            (false, 2),
+            (true, 0),
+            (true, 1),
+            (true, 2),
+        ] {
             let calls = Arc::new(AtomicUsize::new(0));
             let mut plan = Plan::new()
                 .read_set_transform(CountingForward(Arc::clone(&calls)))
                 .build()
                 .expect("prepare");
-            let stage = plan.boundary.as_mut().expect("boundary");
-            match (emission, reads_counter) {
-                (true, false) => stage.stats.emitted = u64::MAX,
-                (true, true) => stage.stats.emitted_reads = u64::MAX,
-                (false, false) => stage.stats.ingested = u64::MAX,
-                (false, true) => stage.stats.ingested_reads = u64::MAX,
-            }
             let mut observer = RunObserver::new("test".to_owned());
+            plan.bind(&mut observer)
+                .expect("a fresh execution should initialize an unused observer");
+            let expected = match field {
+                0 => RecordCounts::for_test(u64::MAX, 0, 0),
+                1 => RecordCounts::for_test(0, u64::MAX, 0),
+                _ => RecordCounts::for_test(0, 0, u64::MAX),
+            };
+            let (entered, emitted) = if emission {
+                (RecordCounts::default(), expected)
+            } else {
+                (expected, RecordCounts::default())
+            };
+            observer
+                .set_stage_counts_for_test(StageId::new(0), entered, emitted)
+                .expect("the initialized first stage should accept overflow-test counts");
+
             let outputs = Cell::new(0);
             let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| {
                 outputs.set(outputs.get() + 1);
                 Ok(())
             };
-            let error = plan
-                .execute(
+            assert!(
+                plan.execute(
                     super::ActiveUnit::Single(record(b"ACGT")),
                     &mut observer,
-                    &mut output,
+                    &mut output
                 )
-                .expect_err("overflow");
-            assert!(
-                matches!(error, RunError::Internal(InternalError::PlanInvariant { detail }) if detail.contains(if emission { "emission count overflow" } else { "ingestion count overflow" }))
+                .is_err()
             );
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
-            assert_eq!(outputs.get(), usize::from(!emission));
-            let stats = plan.boundary.as_ref().expect("boundary").stats;
-            if emission {
-                assert_eq!(stats.emitted, if reads_counter { 0 } else { u64::MAX });
-                assert_eq!(
-                    stats.emitted_reads,
-                    if reads_counter { u64::MAX } else { 0 }
-                );
-            } else {
-                assert_eq!(stats.ingested, if reads_counter { 0 } else { u64::MAX });
-                assert_eq!(
-                    stats.ingested_reads,
-                    if reads_counter { u64::MAX } else { 0 }
-                );
-            }
-            let error = plan
-                .execute(
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(emission));
+            assert_eq!(outputs.get(), 0);
+            let stage = &observer
+                .plan()
+                .expect("the initialized observer should retain its plan summary")
+                .stages()[0];
+            assert_eq!(
+                if emission {
+                    stage.emitted()
+                } else {
+                    stage.entered()
+                },
+                expected
+            );
+            assert!(
+                plan.execute(
                     super::ActiveUnit::Single(record(b"ACGT")),
                     &mut observer,
-                    &mut output,
+                    &mut output
                 )
-                .expect_err("poisoned");
-            assert!(
-                matches!(error, RunError::Internal(InternalError::PlanInvariant { detail }) if detail == "execution already failed")
+                .is_err()
             );
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
-            assert_eq!(outputs.get(), usize::from(!emission));
             assert!(plan.finish(&mut observer, &mut output).is_err());
         }
     }
@@ -2375,6 +3023,10 @@ mod tests {
         }
     }
     impl super::ExecutionStep for FailingIngest {
+        fn code(&self) -> &'static str {
+            "failing_ingest"
+        }
+
         fn apply<'a>(
             &mut self,
             _: super::ActiveUnit<'a>,
@@ -2433,6 +3085,8 @@ mod tests {
             };
             let mut plan = recipe.build().expect("prepare");
             let mut observer = RunObserver::new("test".to_owned());
+            plan.bind(&mut observer)
+                .expect("a fresh execution should initialize an unused observer");
             let outputs = Cell::new(0);
             let mut output =
                 |_: &ExecutionOutcome<'_>, _: &mut RunObserver| -> crate::error::Result<()> {
@@ -2459,6 +3113,15 @@ mod tests {
             );
             assert_eq!(calls.load(Ordering::SeqCst), usize::from(kind < 3));
             assert_eq!(outputs.get(), usize::from(kind >= 3));
+            let summary = observer
+                .plan()
+                .expect("the initialized observer should retain its plan summary");
+            assert!(!summary.drained());
+            if kind < 3 {
+                let failed_stage = &summary.stages()[usize::from(kind == 1)];
+                assert_eq!(failed_stage.entered().units(), 1);
+                assert_eq!(failed_stage.emitted().units(), 0);
+            }
             let error = plan
                 .execute(
                     super::ActiveUnit::Single(record(b"ACGT")),
@@ -2498,6 +3161,9 @@ mod tests {
                 .build()
                 .expect("prepare");
             let mut observer = RunObserver::new("test".to_owned());
+            execution
+                .bind(&mut observer)
+                .expect("a fresh execution should initialize an unused observer");
             let outputs = Cell::new(0);
             let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| {
                 outputs.set(outputs.get() + 1);
@@ -2599,6 +3265,10 @@ mod tests {
     }
 
     impl super::ExecutionStep for CancelStep {
+        fn code(&self) -> &'static str {
+            "cancel_step"
+        }
+
         fn apply<'a>(
             &mut self,
             unit: super::ActiveUnit<'a>,
@@ -2627,6 +3297,8 @@ mod tests {
             .expect("prepare")
             .with_control(&control);
         let mut observer = RunObserver::new("cancel".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| {
             panic!("cancelled execution must not emit")
         };
@@ -2654,12 +3326,14 @@ mod tests {
     fn precancelled_finish_drops_deferred_workers_without_finishing() {
         let control = RunControl::cancellable();
         let finishes = Arc::new(AtomicUsize::new(0));
-        let plan = Plan::new()
+        let mut plan = Plan::new()
             .read_set_transform(BufferDefinition(Arc::clone(&finishes)))
             .build()
             .expect("prepare")
             .with_control(&control);
         let mut observer = RunObserver::new("cancel".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
 
         control.cancel();
@@ -2686,6 +3360,8 @@ mod tests {
                 .expect("prepare")
                 .with_control(&control);
             let mut observer = RunObserver::new("cancel".to_owned());
+            plan.bind(&mut observer)
+                .expect("a fresh execution should initialize an unused observer");
             let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| {
                 panic!("cancelled execution must not emit")
             };
@@ -2728,6 +3404,8 @@ mod tests {
             .expect("prepare")
             .with_control(&control);
         let mut observer = RunObserver::new("cancel".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| {
             panic!("cancelled downstream must not emit")
         };
@@ -2757,6 +3435,8 @@ mod tests {
             .expect("prepare")
             .with_control(&control);
         let mut observer = RunObserver::new("cancel".to_owned());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| {
             control.cancel();
             Err(InternalError::PlanInvariant {

@@ -32,6 +32,10 @@ impl MaxNs {
 }
 
 impl ReadFilter for MaxNs {
+    fn code(&self) -> &'static str {
+        "max_ns"
+    }
+
     type Reason = TooManyNs;
 
     fn evaluate(&mut self, record: &RecordView<'_>) -> Result<(), Self::Reason> {
@@ -81,6 +85,10 @@ impl MinLength {
 }
 
 impl ReadFilter for MinLength {
+    fn code(&self) -> &'static str {
+        "min_length"
+    }
+
     type Reason = TooShort;
 
     fn evaluate(&mut self, record: &RecordView<'_>) -> Result<(), Self::Reason> {
@@ -130,18 +138,25 @@ impl MinMeanQuality {
 }
 
 impl ReadFilter for MinMeanQuality {
+    fn code(&self) -> &'static str {
+        "min_mean_quality"
+    }
+
     type Reason = LowMeanQuality;
 
     fn evaluate(&mut self, record: &RecordView<'_>) -> Result<(), Self::Reason> {
-        let total: u32 = record
+        let total: f64 = record
             .quality()
             .iter()
-            .map(|q| u32::from(q.saturating_sub(33)))
+            .map(|q| f64::from(q.saturating_sub(33)))
             .sum();
-        let observed = f64::from(total)
-            / f64::from(
-                u32::try_from(record.quality().len()).expect("quality length must fit in u32"),
-            );
+        // Counts beyond 2^53 may round, but are not exactly representable as f64;
+        // all lengths and sums previously supported by u32 remain exact.
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "quality lengths may exceed exact f64 integer precision"
+        )]
+        let observed = total / record.quality().len() as f64;
 
         if observed < self.min_mean_q {
             Err(LowMeanQuality {})
@@ -189,6 +204,10 @@ impl MinEntropy {
 }
 
 impl ReadFilter for MinEntropy {
+    fn code(&self) -> &'static str {
+        "min_entropy"
+    }
+
     type Reason = LowEntropy;
 
     fn evaluate(&mut self, record: &RecordView<'_>) -> Result<(), Self::Reason> {
@@ -248,7 +267,60 @@ fn shannon_entropy(sequence: &[u8]) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::shannon_entropy;
+    use super::{MinMeanQuality, shannon_entropy};
+    use crate::{plan::ReadFilter, record::RecordView};
+
+    #[test]
+    fn mean_quality_matches_integer_calculation_at_adjacent_thresholds() {
+        for quality in [&b"!5I"[..], &b"IIII"[..], &b"\0!~"[..], &b"5"[..]] {
+            let total: u32 = quality
+                .iter()
+                .map(|q| u32::from(q.saturating_sub(33)))
+                .sum();
+            let length = u32::try_from(quality.len()).expect("fixture length fits u32");
+            let mean = f64::from(total) / f64::from(length);
+            let record = RecordView::new(b"read", b"", quality);
+            for threshold in [
+                f64::from_bits(mean.to_bits() - 1),
+                mean,
+                f64::from_bits(mean.to_bits() + 1),
+            ] {
+                assert_eq!(
+                    MinMeanQuality::new(threshold).evaluate(&record).is_ok(),
+                    mean >= threshold,
+                    "quality {quality:?}, threshold {threshold}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mean_quality_empty_input_retains_nan_comparison_behavior() {
+        let record = RecordView::new(b"read", b"", b"");
+        for threshold in [0.0, 100.0, f64::INFINITY] {
+            assert!(MinMeanQuality::new(threshold).evaluate(&record).is_ok());
+        }
+    }
+
+    #[test]
+    fn mean_quality_zero_is_accepted_only_at_or_below_zero() {
+        let record = RecordView::new(b"read", b"", b"!!!");
+        assert!(MinMeanQuality::new(0.0).evaluate(&record).is_ok());
+        assert!(
+            MinMeanQuality::new(f64::from_bits(1))
+                .evaluate(&record)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn mean_quality_handles_sum_above_u32_maximum() {
+        // 19,346,700 scores of 222 total 4,294,967,400, just above u32::MAX.
+        let quality = vec![u8::MAX; 19_346_700];
+        let record = RecordView::new(b"read", b"", &quality);
+        assert!(MinMeanQuality::new(222.0).evaluate(&record).is_ok());
+        assert!(MinMeanQuality::new(222.5).evaluate(&record).is_err());
+    }
 
     #[test]
     fn entropy_is_zero_for_homopolymer() {

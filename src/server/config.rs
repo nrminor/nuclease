@@ -262,15 +262,17 @@ impl ServerLimits {
         let max_run_records = size(
             "max_run_records",
             cli.max_run_records.or(file.max_run_records).unwrap_or(
-                u64::try_from(defaults.max_run_records)
-                    .expect("default max_run_records fits in u64"),
+                u64::try_from(defaults.max_run_records).map_err(|_| {
+                    ConfigError::Invalid("default max_run_records exceeds u64".into())
+                })?,
             ),
         )?;
 
         let json_bytes = size(
             "json_bytes",
             cli.json_bytes.or(file.json_bytes).unwrap_or(
-                u64::try_from(defaults.json_bytes).expect("default json_bytes fits in u64"),
+                u64::try_from(defaults.json_bytes)
+                    .map_err(|_| ConfigError::Invalid("default json_bytes exceeds u64".into()))?,
             ),
         )?;
 
@@ -278,26 +280,26 @@ impl ServerLimits {
             "input_buffer_bytes",
             cli.input_buffer_bytes
                 .or(file.input_buffer_bytes)
-                .unwrap_or(
-                    u64::try_from(defaults.input_buffer_bytes)
-                        .expect("default input_buffer_bytes fits in u64"),
-                ),
+                .unwrap_or(u64::try_from(defaults.input_buffer_bytes).map_err(|_| {
+                    ConfigError::Invalid("default input_buffer_bytes exceeds u64".into())
+                })?),
         )?;
 
         let output_buffer_bytes = size(
             "output_buffer_bytes",
             cli.output_buffer_bytes
                 .or(file.output_buffer_bytes)
-                .unwrap_or(
-                    u64::try_from(defaults.output_buffer_bytes)
-                        .expect("default output_buffer_bytes fits in u64"),
-                ),
+                .unwrap_or(u64::try_from(defaults.output_buffer_bytes).map_err(|_| {
+                    ConfigError::Invalid("default output_buffer_bytes exceeds u64".into())
+                })?),
         )?;
 
         let max_line_bytes = size(
             "max_line_bytes",
             cli.max_line_bytes.or(file.max_line_bytes).unwrap_or(
-                u64::try_from(defaults.max_line_bytes).expect("default max_line_bytes fits in u64"),
+                u64::try_from(defaults.max_line_bytes).map_err(|_| {
+                    ConfigError::Invalid("default max_line_bytes exceeds u64".into())
+                })?,
             ),
         )?;
 
@@ -309,8 +311,9 @@ impl ServerLimits {
         )?;
 
         let sort_memory_mib = cli.sort_memory_mib.or(file.sort_memory_mib).unwrap_or(
-            u64::try_from(defaults.sort_memory_bytes / (1024 * 1024))
-                .expect("default sort memory in MiB fits in u64"),
+            u64::try_from(defaults.sort_memory_bytes / (1024 * 1024)).map_err(|_| {
+                ConfigError::Invalid("default sort memory in MiB exceeds u64".into())
+            })?,
         );
 
         let sort_memory_bytes = size("sort_memory_mib", sort_memory_mib)?

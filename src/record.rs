@@ -9,6 +9,81 @@ use crate::error::{HeaderExcerpt, InternalError, PairConstructionError, Result};
 const RECORD_DEBUG_HEADER_BYTES: usize = 96;
 const RECORD_DEBUG_CONTENT_BYTES: usize = 32;
 
+/// Counts of current execution units, records, and sequence bases.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub(crate) struct RecordCounts {
+    units: u64,
+    records: u64,
+    bases: u64,
+}
+
+impl RecordCounts {
+    /// Count one single record without inspecting its contents or qualities.
+    pub(crate) fn single(bases: usize) -> Result<Self> {
+        Ok(Self {
+            units: 1,
+            records: 1,
+            bases: u64::try_from(bases).map_err(|_| InternalError::PlanInvariant {
+                detail: "single-record base count exceeds u64".to_owned(),
+            })?,
+        })
+    }
+
+    /// Count a pair as one unit containing two records.
+    pub(crate) fn pair(left_bases: usize, right_bases: usize) -> Result<Self> {
+        let left = Self::single(left_bases)?;
+        let right = Self::single(right_bases)?;
+        let bases =
+            left.bases
+                .checked_add(right.bases)
+                .ok_or_else(|| InternalError::PlanInvariant {
+                    detail: format!(
+                        "paired-record base count overflow: {} + {}",
+                        left.bases, right.bases,
+                    ),
+                })?;
+
+        Ok(Self {
+            units: 1,
+            records: 2,
+            bases,
+        })
+    }
+
+    /// Compute all new counts before allowing any caller to update its state.
+    pub(crate) fn checked_add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            units: self.units.checked_add(other.units)?,
+            records: self.records.checked_add(other.records)?,
+            bases: self.bases.checked_add(other.bases)?,
+        })
+    }
+
+    /// Number of single-record or paired-record execution units.
+    pub(crate) fn units(self) -> u64 {
+        self.units
+    }
+
+    /// Number of current records, not original-read ancestry.
+    pub(crate) fn records(self) -> u64 {
+        self.records
+    }
+
+    /// Sum of current sequence lengths.
+    pub(crate) fn bases(self) -> u64 {
+        self.bases
+    }
+
+    /// Construct artificial counts for overflow and report-size tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(units: u64, records: u64, bases: u64) -> Self {
+        Self {
+            units,
+            records,
+            bases,
+        }
+    }
+}
 /// Borrowed view of a biological sequence record.
 ///
 /// Implementors expose header, sequence, and optional quality bytes without forcing ownership.
@@ -366,21 +441,28 @@ impl<'a> RecordView<'a> {
     ///
     /// Returns an error when the provided sequence and quality slices are not the same length.
     pub fn with_sequence_and_quality(self, sequence: &'a [u8], quality: &'a [u8]) -> Result<Self> {
-        if sequence.len() != quality.len() {
-            return Err(InternalError::ReplacementLength {
-                header: String::from_utf8_lossy(self.header).into_owned(),
-                sequence_len: sequence.len(),
-                quality_len: quality.len(),
-            }
-            .into());
-        }
-
-        Ok(Self {
+        let replacement = Self {
             header: self.header,
             sequence,
             quality,
             source: self.source,
-        })
+        };
+        replacement.validate_lengths()?;
+        Ok(replacement)
+    }
+
+    /// Check FASTQ length equality before a transform slices or rewrites a record.
+    pub(crate) fn validate_lengths(&self) -> Result<()> {
+        if self.sequence.len() != self.quality.len() {
+            return Err(InternalError::ReplacementLength {
+                header: String::from_utf8_lossy(self.header).into_owned(),
+                sequence_len: self.sequence.len(),
+                quality_len: self.quality.len(),
+            }
+            .into());
+        }
+
+        Ok(())
     }
 
     pub(crate) fn pair_key(&self) -> &'a [u8] {
@@ -416,8 +498,50 @@ impl<'a> RecordView<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{InputSource, LeftMate, MateRecord, RecordPair, RecordView, RightMate};
+    use super::{
+        InputSource, LeftMate, MateRecord, RecordCounts, RecordPair, RecordView, RightMate,
+    };
     use crate::error::PairConstructionError;
+
+    #[test]
+    fn record_counts_preserve_unit_shapes_and_checked_addition() -> crate::error::Result<()> {
+        let single = RecordCounts::single(7)?;
+        let pair = RecordCounts::pair(11, 13)?;
+
+        assert_eq!(
+            (single.units(), single.records(), single.bases()),
+            (1, 1, 7)
+        );
+        assert_eq!((pair.units(), pair.records(), pair.bases()), (1, 2, 24));
+        assert_eq!(RecordCounts::default().checked_add(single), Some(single));
+        assert_eq!(
+            single.checked_add(pair),
+            Some(RecordCounts {
+                units: 2,
+                records: 3,
+                bases: 31,
+            })
+        );
+
+        for maximum in [
+            RecordCounts {
+                units: u64::MAX,
+                ..single
+            },
+            RecordCounts {
+                records: u64::MAX,
+                ..single
+            },
+            RecordCounts {
+                bases: u64::MAX,
+                ..single
+            },
+        ] {
+            assert_eq!(maximum.checked_add(single), None);
+        }
+
+        Ok(())
+    }
 
     #[test]
     fn pair_key_strips_slash_mate_suffix() {

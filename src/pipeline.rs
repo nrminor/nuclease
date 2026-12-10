@@ -789,6 +789,8 @@ impl<'a> Run<'a> {
             .into());
         }
 
+        self.plan.bind(observer)?;
+
         match input {
             Input::Single(input) => single::process(input, &mut self, observer, output)?,
             Input::Paired(input) => paired::process(input, &mut self, observer, output)?,
@@ -2139,6 +2141,7 @@ mod tests {
         units: &[ActiveUnit<'_>],
     ) -> Result<(Vec<u8>, Vec<ReadSetStats>, u64)> {
         let mut observer = RunObserver::new("configuration parity".to_owned());
+        plan.bind(&mut observer)?;
         let mut output = Vec::new();
 
         let mut sink = |outcome: &ExecutionOutcome<'_>, observer: &mut RunObserver| {
@@ -3200,6 +3203,7 @@ mod tests {
             .min_length(3)
             .build()?;
         let mut observer = RunObserver::new("boundary test".to_owned());
+        plan.bind(&mut observer)?;
         let mut emitted = Vec::new();
         let mut terminal = |outcome: &ExecutionOutcome<'_>, observer: &mut RunObserver| {
             for record in outcome.emitted() {
@@ -3270,6 +3274,7 @@ mod tests {
             .min_length(3)
             .build()?;
         let mut observer = RunObserver::new("pair boundary test".to_owned());
+        plan.bind(&mut observer)?;
         for (left, right) in [("AAA", "CCC"), ("AAA", "CCC"), ("CCC", "GGG"), ("A", "C")] {
             let quality = vec![b'I'; left.len()];
             let pair = RecordPair::from_preserved_mates(

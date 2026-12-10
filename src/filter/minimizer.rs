@@ -450,6 +450,10 @@ impl MinimizerWorker {
 }
 
 impl ReadFilter for MinimizerWorker {
+    fn code(&self) -> &'static str {
+        "selection"
+    }
+
     type Reason = NotSelected;
     fn evaluate(&mut self, record: &RecordView<'_>) -> std::result::Result<(), Self::Reason> {
         self.keep(|kernel| kernel.classify_read(record.sequence()).is_match)
@@ -606,6 +610,8 @@ mod tests {
             let mut plan = Plan::new().step(filter).build().expect("build");
             let record = RecordView::new(b"read", b"AAA", b"III");
             let mut observer = RunObserver::new("test".to_owned());
+            plan.bind(&mut observer)
+                .expect("a fresh execution should initialize an unused observer");
             let mut seen = false;
             plan.execute(
                 ActiveUnit::Single(record),
@@ -672,6 +678,9 @@ mod tests {
                 let mut second = recipe.build().expect("second worker");
                 drop(recipe);
                 for plan in [&mut first, &mut second] {
+                    let mut observer = RunObserver::new("test".to_owned());
+                    plan.bind(&mut observer)
+                        .expect("a fresh execution should initialize an unused observer");
                     for (seq, e, d) in [
                         (b"NNN".as_slice(), false, false),
                         (b"AAA", true, false),
@@ -687,7 +696,6 @@ mod tests {
                         };
                         let quality = vec![b'I'; seq.len()];
                         let record = RecordView::new(b"read", seq, &quality);
-                        let mut observer = RunObserver::new("test".to_owned());
                         let mut seen = false;
                         plan.execute(
                             ActiveUnit::Single(record),
@@ -725,6 +733,9 @@ mod tests {
                 )
                 .orphan_policy(policy);
             let mut plan = recipe.build().expect("worker");
+            let mut observer = RunObserver::new("test".to_owned());
+            plan.bind(&mut observer)
+                .expect("a fresh execution should initialize an unused observer");
             for (left, right, keep) in [
                 (b"AAA".as_slice(), b"CCC".as_slice(), true),
                 (b"CCC", b"AAA", true),
@@ -734,7 +745,7 @@ mod tests {
                 let left = RecordView::new(b"read", left, b"III");
                 let right = RecordView::new(b"read", right, b"III");
                 let pair = RecordPair::try_new(left.into(), right.into()).expect("pair");
-                let mut observer = RunObserver::new("test".to_owned());
+                let previous_rejected = observer.reads_rejected;
                 let mut seen = false;
                 plan.execute(
                     ActiveUnit::Pair(pair),
@@ -748,7 +759,10 @@ mod tests {
                 )
                 .expect("execute");
                 assert!(seen);
-                assert_eq!(observer.reads_rejected, if keep { 0 } else { 2 });
+                assert_eq!(
+                    observer.reads_rejected - previous_rejected,
+                    if keep { 0 } else { 2 }
+                );
                 assert_eq!(observer.reads_suppressed, 0);
             }
         }

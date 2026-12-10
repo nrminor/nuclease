@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use crate::{
     error::{self, IoError, Result},
-    observer::{InvalidInputEvent, RunObserver},
+    observer::{InvalidInputEvent, PlanSummary, RunObserver},
 };
 
 /// Lightweight run context needed to explain a preprocessing run.
@@ -70,6 +70,8 @@ pub struct CountBreakdown {
 /// Compact owned summary for stderr presentation and JSON serialization.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RunSummary {
+    /// Structural stage observations, when supported by the executor.
+    pub plan: Option<PlanSummary>,
     /// Run context explaining where data came from and how it was processed.
     pub context: RunContext,
     /// Total elapsed runtime in seconds.
@@ -136,6 +138,7 @@ impl RunSummary {
         let paired = context.layout == RunLayout::Paired;
 
         Self {
+            plan: observer.plan().cloned(),
             context,
             elapsed_seconds,
             reads_per_second: rate(observer.reads_seen, elapsed_seconds),
@@ -225,9 +228,72 @@ fn render_summary(summary: &RunSummary) -> String {
     write_context(&mut output, summary);
     write_totals(&mut output, summary);
     write_pairs(&mut output, summary);
+    write_plan(&mut output, summary);
     write_invalid_input_samples(&mut output, summary);
     write_breakdowns(&mut output, summary);
     output
+}
+
+fn write_plan(output: &mut String, summary: &RunSummary) {
+    let Some(plan) = &summary.plan else {
+        return;
+    };
+
+    let state = if plan.drained() { "drained" } else { "partial" };
+    let _ = writeln!(output, "\n  plan stages ({state}):");
+    output.push_str("    A unit is one single record or one pair; stage counts are not original-read survival.\n");
+    if !plan.drained() {
+        output.push_str("    Partial execution: differences between entered and emitted counts are not necessarily losses.\n");
+    }
+    let rows = plan
+        .stages()
+        .iter()
+        .map(|stage| {
+            let entered = stage.entered();
+            let emitted = stage.emitted();
+            [
+                stage.index().to_string(),
+                stage.code().to_owned(),
+                format!("{} -> {}", entered.units(), emitted.units()),
+                format!("{} -> {}", entered.records(), emitted.records()),
+                format!("{} -> {}", entered.bases(), emitted.bases()),
+            ]
+        })
+        .collect::<Vec<_>>();
+    write_stage_rows(output, &rows);
+}
+
+fn write_stage_rows(output: &mut String, rows: &[[String; 5]]) {
+    let headers = [
+        "index",
+        "code",
+        "units in -> out",
+        "records in -> out",
+        "bases in -> out",
+    ];
+    let mut widths = headers.map(str::len);
+    for row in rows {
+        for (width, value) in widths.iter_mut().zip(row) {
+            *width = (*width).max(value.len());
+        }
+    }
+    let body = rows.iter().map(|row| row.each_ref().map(String::as_str));
+    for row in std::iter::once(headers).chain(body) {
+        let _ = writeln!(
+            output,
+            "    {:>w0$}  {:<w1$}  {:>w2$}  {:>w3$}  {:>w4$}",
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2],
+            w3 = widths[3],
+            w4 = widths[4]
+        );
+    }
 }
 
 fn write_context(output: &mut String, summary: &RunSummary) {
@@ -274,16 +340,20 @@ fn write_totals(output: &mut String, summary: &RunSummary) {
         "  throughput:          {:.1} reads/s, {:.1} bases/s",
         summary.reads_per_second, summary.bases_per_second
     );
-    let _ = writeln!(output, "  reads seen:          {}", summary.reads_seen);
     let _ = writeln!(
         output,
-        "  reads emitted:       {} ({:.2}%)",
+        "  reads seen:          {} input records",
+        summary.reads_seen
+    );
+    let _ = writeln!(
+        output,
+        "  reads emitted:       {} ({:.2}% of input records)",
         summary.reads_emitted,
         summary.read_retention_fraction * 100.0
     );
     let _ = writeln!(
         output,
-        "  reads rejected:      {} ({:.2}%)",
+        "  reads rejected:      {} ({:.2}% of input record count)",
         summary.reads_rejected,
         summary.read_rejection_fraction * 100.0
     );
@@ -292,6 +362,7 @@ fn write_totals(output: &mut String, summary: &RunSummary) {
         "  reads suppressed:    {}",
         summary.reads_suppressed
     );
+    output.push_str("    (passing mates suppressed by paired filtering)\n");
     let _ = writeln!(
         output,
         "  invalid reads:       {} ({:.2}%)",
@@ -301,10 +372,11 @@ fn write_totals(output: &mut String, summary: &RunSummary) {
     let _ = writeln!(output, "  bases seen:          {}", summary.bases_seen);
     let _ = writeln!(
         output,
-        "  bases emitted:       {} ({:.2}%)",
+        "  bases emitted:       {} ({:.2}% of input bases)",
         summary.bases_emitted,
         summary.base_retention_fraction * 100.0
     );
+    output.push_str("    Output/input ratios compare counts, not survival of original reads.\n");
 }
 
 fn write_pairs(output: &mut String, summary: &RunSummary) {
@@ -313,16 +385,19 @@ fn write_pairs(output: &mut String, summary: &RunSummary) {
         summary.pairs_emitted,
         summary.pairs_rejected,
     ) {
-        let _ = writeln!(output, "  pairs seen:          {pairs_seen}");
         let _ = writeln!(
             output,
-            "  pairs emitted:       {} ({:.2}%)",
+            "  pairs seen:          {pairs_seen} (paired-input groups)"
+        );
+        let _ = writeln!(
+            output,
+            "  output groups:       {} (including merged singles; {:.2}% of input groups)",
             pairs_emitted,
             summary.pair_retention_fraction.unwrap_or_default() * 100.0
         );
         let _ = writeln!(
             output,
-            "  pairs rejected:      {} ({:.2}%)",
+            "  pairs rejected:      {} paired-input outcomes ({:.2}% of input groups)",
             pairs_rejected,
             summary.pair_rejection_fraction.unwrap_or_default() * 100.0
         );
@@ -449,7 +524,7 @@ fn write_breakdowns(output: &mut String, summary: &RunSummary) {
         for breakdown in &summary.rejection_breakdown {
             let _ = writeln!(
                 output,
-                "    {:<20} {:>10} ({:.2}% of reads, {:.2}% of rejected)",
+                "    {:<20} {:>10} ({:.2}% of input records, {:.2}% of rejected records)",
                 breakdown.code,
                 breakdown.count,
                 breakdown.fraction_of_reads_seen * 100.0,
@@ -461,13 +536,7 @@ fn write_breakdowns(output: &mut String, summary: &RunSummary) {
     if !summary.transform_breakdown.is_empty() {
         output.push_str("\n  transforms applied:\n");
         for breakdown in &summary.transform_breakdown {
-            let _ = writeln!(
-                output,
-                "    {:<20} {:>10} ({:.2}% of reads)",
-                breakdown.code,
-                breakdown.count,
-                breakdown.fraction_of_reads_seen * 100.0,
-            );
+            let _ = writeln!(output, "    {:<20} {:>10}", breakdown.code, breakdown.count);
         }
     }
 }
@@ -512,11 +581,12 @@ fn rate(total: u64, elapsed_seconds: f64) -> f64 {
     }
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "report ratios use the nearest f64 representation of counts"
+)]
 fn u64_to_f64(value: u64) -> f64 {
-    value
-        .to_string()
-        .parse::<f64>()
-        .expect("u64 should always parse into f64")
+    value as f64
 }
 
 #[cfg(test)]
@@ -529,13 +599,15 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        IngressMode, RunContext, RunLayout, RunSummary, render_summary, write_summary_json,
-        write_summary_to,
+        IngressMode, RunContext, RunLayout, RunSummary, render_summary, u64_to_f64,
+        write_summary_json, write_summary_to,
     };
     use crate::{
         error::{IoError, ReportWriteError, RunError},
-        observer::{InvalidInputEvent, RunObserver},
-        record::MateSide,
+        filter::MinLength,
+        observer::{InvalidInputEvent, PlanSummary, RunObserver, StageSummary},
+        plan::{ActiveUnit, BuildPlan, Execute, ExecutionOutcome, Plan},
+        record::{MateSide, RecordCounts, RecordView},
     };
 
     struct FailingWriter {
@@ -619,6 +691,131 @@ mod tests {
     }
 
     #[test]
+    fn numeric_conversion_matches_previous_decimal_conversion() {
+        for value in [0, 1, 1_u64 << 53, (1_u64 << 53) + 1, 1_u64 << 63, u64::MAX] {
+            let previous = value
+                .to_string()
+                .parse::<f64>()
+                .expect("decimal count parses as f64");
+            assert_eq!(u64_to_f64(value), previous);
+        }
+    }
+
+    #[test]
+    fn stage_columns_align_for_long_codes_and_maximum_counts() {
+        let first = RecordCounts::for_test(u64::MAX, 1, 4);
+        let second = RecordCounts::for_test(1, u64::MAX, u64::MAX);
+        let mut summary =
+            RunSummary::from_observer(sample_context(), &sample_observer(), Duration::ZERO);
+        summary.plan = Some(PlanSummary::for_test(
+            true,
+            vec![
+                StageSummary::for_test(
+                    0,
+                    "a_very_long_operation_code_exceeding_the_header",
+                    first,
+                    first,
+                ),
+                StageSummary::for_test(12, "short", second, second),
+            ],
+        ));
+        let output = render_summary(&summary);
+        let lines = output
+            .lines()
+            .skip_while(|line| !line.contains("bases in -> out"))
+            .take(3)
+            .collect::<Vec<_>>();
+        assert_eq!(lines[0].len(), lines[1].len());
+        assert_eq!(lines[1].len(), lines[2].len());
+        assert_eq!(
+            lines[0].find("bases in -> out").expect("bases header") + "bases in -> out".len(),
+            lines[2].len()
+        );
+        assert!(lines[1].contains("18446744073709551615 -> 18446744073709551615"));
+    }
+
+    #[test]
+    fn plan_rendering_tracks_counts_and_partial_state() {
+        let mut plan = Plan::new()
+            .step(MinLength::new(2))
+            .step(MinLength::new(2))
+            .build()
+            .expect("prepare two filter stages");
+        let mut observer = RunObserver::new("test".to_owned());
+        plan.bind(&mut observer).expect("bind plan to observer");
+        let mut output = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
+        plan.execute(
+            ActiveUnit::Single(RecordView::new(b"read", b"ACGT", b"IIII")),
+            &mut observer,
+            &mut output,
+        )
+        .expect("execute the test record");
+        let partial = RunSummary::from_observer(sample_context(), &observer, Duration::ZERO);
+        let rendered = render_summary(&partial);
+        assert!(rendered.contains("plan stages (partial)"));
+        assert!(rendered.contains("not necessarily losses"));
+        assert_eq!(
+            rendered
+                .lines()
+                .filter(|line| line.contains("min_length")
+                    && line.contains("1 -> 1")
+                    && line.contains("4 -> 4"))
+                .count(),
+            2
+        );
+        plan.finish(&mut observer, &mut output)
+            .expect("drain the test plan");
+        let drained = render_summary(&RunSummary::from_observer(
+            sample_context(),
+            &observer,
+            Duration::ZERO,
+        ));
+        assert!(drained.contains("plan stages (drained)"));
+        assert!(!drained.contains("not necessarily losses"));
+    }
+
+    #[test]
+    fn unregistered_observer_serializes_legacy_fields_and_null_plan() {
+        let mut observer = RunObserver::new("test".to_owned());
+        observer.reads_seen = 10;
+        observer.reads_emitted = 5;
+        observer.reads_rejected = 2;
+        observer.reads_suppressed = 1;
+        observer.bases_seen = 100;
+        observer.bases_emitted = 40;
+        observer.pairs_seen = 5;
+        observer.pairs_emitted = 2;
+        observer.pairs_rejected = 1;
+        observer.rejection_counts.insert("too_short", 2);
+        observer.transform_counts.insert("trim", 3);
+        let summary =
+            RunSummary::from_observer(sample_context(), &observer, Duration::from_secs(2));
+        let actual = serde_json::to_value(summary).expect("serialize summary");
+
+        assert_eq!(
+            actual,
+            serde_json::json!({
+                "plan": null,
+                "context": {
+                    "ingress_mode": "ena", "layout": "paired", "accession": "SRR35939766",
+                    "input1": null, "input2": null
+                },
+                "elapsed_seconds": 2.0, "reads_per_second": 5.0, "bases_per_second": 50.0,
+                "reads_seen": 10, "reads_emitted": 5, "reads_rejected": 2, "reads_suppressed": 1,
+                "invalid_reads": 0, "read_retention_fraction": 0.5, "read_rejection_fraction": 0.2,
+                "invalid_read_fraction": 0.0, "bases_seen": 100, "bases_emitted": 40,
+                "base_retention_fraction": 0.4, "pairs_seen": 5, "pairs_emitted": 2,
+                "pairs_rejected": 1, "invalid_pairs": 0, "pair_retention_fraction": 0.4,
+                "pair_rejection_fraction": 0.2, "invalid_pair_fraction": 0.0,
+                "admission_samples": [], "admission_samples_truncated": false,
+                "admission_event_breakdown": [],
+                "rejection_breakdown": [{"code":"too_short", "count":2, "fraction_of_reads_seen":0.2, "fraction_of_category":1.0}],
+                "transform_breakdown": [{"code":"trim", "count":3, "fraction_of_reads_seen":0.3, "fraction_of_category":1.0}]
+            })
+        );
+    }
+
+    #[test]
     fn render_summary_includes_breakdowns_and_metadata() {
         let summary =
             RunSummary::from_observer(sample_context(), &sample_observer(), Duration::from_secs(2));
@@ -628,8 +825,15 @@ mod tests {
         assert!(rendered.contains("layout:              paired"));
         assert!(rendered.contains("rejection reasons:"));
         assert!(rendered.contains("too_short"));
+        assert!(rendered.contains("of input records"));
+        assert!(rendered.contains("of rejected records"));
         assert!(rendered.contains("transforms applied:"));
         assert!(rendered.contains("trim_adapters"));
+        let transform_line = rendered
+            .lines()
+            .find(|line| line.contains("trim_adapters"))
+            .expect("transform count is rendered");
+        assert!(!transform_line.contains('%'));
         assert!(rendered.contains("invalid-input samples:"));
         assert!(rendered.contains("SRR35939766.42 instrument/2"));
     }
