@@ -131,6 +131,8 @@ Sorting and deduplication accept singles, complete pairs, and paired streams con
 
 ### Input and output behavior
 
+Run reports show the units, records, and bases entering and leaving each logical processing stage. A unit is one single record or one pair; stage counts describe local traffic, not original-read survival. Differences can reflect merging or buffered work as well as filtering, so they are not automatically rejection counts. JSON summaries retain the existing fields and add `plan`, containing `drained` and an ordered `stages` list (or `null` when stage observations are unavailable). Draining means the processing plan finished, not that output flushing or report finalization succeeded; retained HTTP reports separately indicate overall completeness.
+
 Use `-p`/`--passthrough` to parse and validate input without ordinary preprocessing filters or transforms. Explicit `--sort` or `--dedup` still runs when requested. Passthrough output is produced by nuclease's normal FASTQ writer rather than copied byte-for-byte from the input, and it cannot be combined with `--merge-pairs` or Deacon selection.
 
 For paired-end input, the CLI currently uses the `DropPair` orphan policy during paired processing: if one mate is rejected, the surviving mate is suppressed rather than emitted. With `--merge-pairs`, successfully merged pairs become single records and continue through the rest of the pipeline as single records. Pairs that cannot be merged continue through paired processing as the original mate pair. Because a merge-enabled run may contain a mix of merged single records and unmerged pairs, `--merge-pairs` requires paired input and single-stream output rather than split `--out1`/`--out2` files. The execution engine also has an internal `EmitOrphan` policy, but orphan emission is not exposed as a supported CLI/output mode yet. Open an issue if you'd like that prioritized!
@@ -355,10 +357,11 @@ impl TrimPrefix {
 }
 ```
 
-The `ReadTransform` implementation receives a borrowed `RecordView` and a reusable `TransformArena`. If the transform changes the read, it places the changed sequence and quality slices in the arena and returns a new view:
+The `ReadTransform` implementation receives a borrowed `RecordView` and a reusable `TransformArena`. If the transform changes the read, it places the changed sequence and quality slices in the arena and returns a new view. Execution errors propagate through `Result` rather than becoming read rejections:
 
 ```rust
 use crate::{
+    error::Result,
     plan::{ReadTransform, TransformArena, TransformResult},
     record::RecordView,
 };
@@ -368,31 +371,26 @@ impl ReadTransform for TrimPrefix {
         "trim_prefix"
     }
 
-    fn apply<'a>(&self, record: RecordView<'a>, arena: &'a TransformArena) -> TransformResult<'a> {
-        assert_eq!(
-            record.sequence().len(),
-            record.quality().len(),
-            "prefix trimming requires equal sequence and quality lengths"
-        );
+    fn apply<'a>(&self, record: RecordView<'a>, arena: &'a TransformArena) -> Result<TransformResult<'a>> {
+        record.validate_lengths()?;
 
         let trim_start = self.bases.min(record.sequence().len());
 
         if trim_start == 0 {
-            return TransformResult {
+            return Ok(TransformResult {
                 record,
                 applied: false,
-            };
+            });
         }
 
-        TransformResult {
+        Ok(TransformResult {
             record: record
                 .with_sequence_and_quality(
                     arena.alloc_slice_copy(&record.sequence()[trim_start..]),
                     arena.alloc_slice_copy(&record.quality()[trim_start..]),
-                )
-                .expect("prefix trimming should preserve equal sequence and quality lengths"),
+                )?,
             applied: true,
-        }
+        })
     }
 }
 ```
