@@ -5,6 +5,7 @@ use std::{fmt, str::FromStr};
 use serde::Deserialize;
 
 use crate::{
+    error::InternalError,
     plan::{
         BuildPlan, PrepareExecutionStep, ReadTransform, TransformArena, TransformResult,
         TransformStep,
@@ -103,12 +104,12 @@ impl ReadTransform for QualityBin {
         "quality_bin"
     }
 
-    fn apply<'a>(&self, record: RecordView<'a>, arena: &'a TransformArena) -> TransformResult<'a> {
-        assert_eq!(
-            record.sequence().len(),
-            record.quality().len(),
-            "quality binning requires equal sequence and quality lengths"
-        );
+    fn apply<'a>(
+        &self,
+        record: RecordView<'a>,
+        arena: &'a TransformArena,
+    ) -> crate::error::Result<TransformResult<'a>> {
+        record.validate_lengths()?;
 
         let binned_quality = arena.alloc_slice_copy_mut(record.quality());
         let mut changed = false;
@@ -120,18 +121,16 @@ impl ReadTransform for QualityBin {
         }
 
         if !changed {
-            return TransformResult {
+            return Ok(TransformResult {
                 record,
                 applied: false,
-            };
+            });
         }
 
-        TransformResult {
-            record: record
-                .with_sequence_and_quality(record.sequence(), binned_quality)
-                .expect("quality binning should preserve equal sequence and quality lengths"),
+        Ok(TransformResult {
+            record: record.with_sequence_and_quality(record.sequence(), binned_quality)?,
             applied: true,
-        }
+        })
     }
 }
 
@@ -156,15 +155,22 @@ impl QualityTrim {
     }
 
     /// Return the exclusive trim end selected by the 3' quality-trimming algorithm.
-    fn quality_trim_end(&self, quality: &[u8]) -> usize {
-        let mut best_sum = 0_i32;
-        let mut running_sum = 0_i32;
+    fn quality_trim_end(&self, quality: &[u8]) -> crate::error::Result<usize> {
+        let mut best_sum = 0_i64;
+        let mut running_sum = 0_i64;
         let mut trim_end = quality.len();
 
         for (idx, &ascii_q) in quality.iter().enumerate().rev() {
-            let q = i32::from(ascii_q.saturating_sub(33));
-            let score = i32::from(self.cutoff) - q;
-            running_sum += score;
+            let q = i64::from(ascii_q.saturating_sub(33));
+            let score = i64::from(self.cutoff) - q;
+            running_sum = running_sum.checked_add(score).ok_or_else(|| {
+                InternalError::PlanInvariant {
+                    detail: format!(
+                        "quality_trim score overflow at quality offset {idx}: current={running_sum}, adding={score}, cutoff={}",
+                        self.cutoff,
+                    ),
+                }
+            })?;
 
             if running_sum < 0 {
                 break;
@@ -174,7 +180,7 @@ impl QualityTrim {
             }
         }
 
-        trim_end
+        Ok(trim_end)
     }
 }
 
@@ -183,31 +189,29 @@ impl ReadTransform for QualityTrim {
         "quality_trim"
     }
 
-    fn apply<'a>(&self, record: RecordView<'a>, _arena: &'a TransformArena) -> TransformResult<'a> {
-        assert_eq!(
-            record.sequence().len(),
-            record.quality().len(),
-            "quality trimming requires equal sequence and quality lengths"
-        );
+    fn apply<'a>(
+        &self,
+        record: RecordView<'a>,
+        _arena: &'a TransformArena,
+    ) -> crate::error::Result<TransformResult<'a>> {
+        record.validate_lengths()?;
 
-        let trim_end = self.quality_trim_end(record.quality());
+        let trim_end = self.quality_trim_end(record.quality())?;
 
         if trim_end == record.sequence().len() {
-            return TransformResult {
+            return Ok(TransformResult {
                 record,
                 applied: false,
-            };
+            });
         }
 
-        TransformResult {
-            record: record
-                .with_sequence_and_quality(
-                    &record.sequence()[..trim_end],
-                    &record.quality()[..trim_end],
-                )
-                .expect("quality trimming should preserve equal sequence and quality lengths"),
+        Ok(TransformResult {
+            record: record.with_sequence_and_quality(
+                &record.sequence()[..trim_end],
+                &record.quality()[..trim_end],
+            )?,
             applied: true,
-        }
+        })
     }
 }
 
@@ -240,11 +244,25 @@ impl<T> QualityBinTransform for T where T: BuildPlan {}
 #[cfg(test)]
 mod tests {
     use crate::{
+        error::{InternalError, RunError},
         plan::{ReadTransform, TransformArena},
         record::RecordView,
     };
 
     use super::{QualityBin, QualityBinCount, QualityTrim};
+
+    #[test]
+    fn quality_trim_scores_can_exceed_i32_without_overflow() -> crate::error::Result<()> {
+        let cutoff = u8::MAX;
+        let length = usize::try_from(i32::MAX)
+            .expect("supported targets can address the i32 score-boundary fixture")
+            / usize::from(cutoff)
+            + 1;
+        let quality = vec![b'!'; length];
+
+        assert_eq!(QualityTrim::new(cutoff).quality_trim_end(&quality)?, 0);
+        Ok(())
+    }
 
     #[test]
     fn quality_bin_count_json_requires_supported_integers() {
@@ -279,10 +297,30 @@ mod tests {
     }
 
     #[test]
+    fn quality_transforms_report_mismatched_lengths() {
+        let arena = TransformArena::new();
+        let malformed = record(b"ACGT", b"III");
+        let bin = QualityBin::new(QualityBinCount::Two);
+        let trim = QualityTrim::new(20);
+        for transform in [&bin as &dyn ReadTransform, &trim] {
+            assert!(matches!(
+                transform.apply(malformed, &arena),
+                Err(RunError::Internal(InternalError::ReplacementLength {
+                    sequence_len: 4,
+                    quality_len: 3,
+                    ..
+                }))
+            ));
+        }
+    }
+
+    #[test]
     fn quality_trim_leaves_high_quality_read_unchanged() {
         let trimmer = QualityTrim::new(20);
         let arena = TransformArena::new();
-        let result = trimmer.apply(record(b"ACGT", b"IIII"), &arena);
+        let result = trimmer
+            .apply(record(b"ACGT", b"IIII"), &arena)
+            .expect("valid quality transform should succeed");
 
         assert!(!result.applied);
         assert_eq!(result.record.sequence(), b"ACGT");
@@ -292,7 +330,9 @@ mod tests {
     fn quality_trim_removes_low_quality_suffix() {
         let trimmer = QualityTrim::new(20);
         let arena = TransformArena::new();
-        let result = trimmer.apply(record(b"ACGTAC", b"IIIII!"), &arena);
+        let result = trimmer
+            .apply(record(b"ACGTAC", b"IIIII!"), &arena)
+            .expect("valid quality transform should succeed");
 
         assert!(result.applied);
         assert_eq!(result.record.sequence(), b"ACGTA");
@@ -303,7 +343,9 @@ mod tests {
     fn quality_trim_preserves_recovered_high_quality_tail() {
         let trimmer = QualityTrim::new(20);
         let arena = TransformArena::new();
-        let result = trimmer.apply(record(b"ACGT", b"I!II"), &arena);
+        let result = trimmer
+            .apply(record(b"ACGT", b"I!II"), &arena)
+            .expect("valid quality transform should succeed");
 
         assert!(!result.applied);
         assert_eq!(result.record.sequence(), b"ACGT");
@@ -314,7 +356,9 @@ mod tests {
     fn quality_trim_can_trim_entire_read_without_rejecting() {
         let trimmer = QualityTrim::new(20);
         let arena = TransformArena::new();
-        let result = trimmer.apply(record(b"ACGT", b"!!!!"), &arena);
+        let result = trimmer
+            .apply(record(b"ACGT", b"!!!!"), &arena)
+            .expect("valid quality transform should succeed");
 
         assert!(result.applied);
         assert_eq!(result.record.sequence(), b"");
@@ -325,7 +369,9 @@ mod tests {
     fn quality_bin_two_bins_maps_exact_boundary_to_upper_bin() {
         let binner = QualityBin::new(QualityBinCount::Two);
         let arena = TransformArena::new();
-        let result = binner.apply(record(b"ACG", b"!5I"), &arena);
+        let result = binner
+            .apply(record(b"ACG", b"!5I"), &arena)
+            .expect("valid quality transform should succeed");
 
         assert!(result.applied);
         assert_eq!(result.record.sequence(), b"ACG");
@@ -336,7 +382,9 @@ mod tests {
     fn quality_bin_three_bins_uses_platform_neutral_boundaries() {
         let binner = QualityBin::new(QualityBinCount::Three);
         let arena = TransformArena::new();
-        let result = binner.apply(record(b"ACG", b"!5I"), &arena);
+        let result = binner
+            .apply(record(b"ACG", b"!5I"), &arena)
+            .expect("valid quality transform should succeed");
 
         assert!(result.applied);
         assert_eq!(result.record.quality(), b"'5B");
@@ -346,7 +394,9 @@ mod tests {
     fn quality_bin_five_bins_preserves_already_representative_quality() {
         let binner = QualityBin::new(QualityBinCount::Five);
         let arena = TransformArena::new();
-        let result = binner.apply(record(b"ACGTA", b"%-5=E"), &arena);
+        let result = binner
+            .apply(record(b"ACGTA", b"%-5=E"), &arena)
+            .expect("valid quality transform should succeed");
 
         assert!(!result.applied);
         assert_eq!(result.record.quality(), b"%-5=E");

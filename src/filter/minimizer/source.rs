@@ -258,9 +258,12 @@ fn paths_collide(save: &Path, other: &Path) -> io::Result<bool> {
     let probe = tempfile::Builder::new()
         .prefix(".nuclease-path-check-")
         .tempdir_in(parent_dir(save))?;
-    let original = probe
-        .path()
-        .join(save.file_name().expect("validated save filename"));
+    let original = probe.path().join(save.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "index destination needs a filename",
+        )
+    })?);
     let alternate = probe.path().join(other_name);
     File::create_new(&original)?;
     match same_file::is_same_file(original, alternate) {

@@ -580,6 +580,8 @@ mod tests {
                 .build()
                 .expect("plan");
             let mut observer = RunObserver::new("orphan-test".into());
+            plan.bind(&mut observer)
+                .expect("a fresh execution should initialize an unused observer");
             let mut sequences = Vec::new();
             let mut output = |outcome: &crate::plan::ExecutionOutcome<'_>, _: &mut RunObserver| {
                 sequences.extend(outcome.emitted().map(|r| r.sequence().to_vec()));
@@ -803,6 +805,8 @@ mod tests {
         cfg.temp_dir = Some(dir.path().to_owned());
         let mut plan = Plan::new().read_set_transform(cfg).build().expect("plan");
         let mut observer = RunObserver::new("sink-error".into());
+        plan.bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let mut calls = 0;
         let mut accepted = Vec::new();
         let mut output = |outcome: &crate::plan::ExecutionOutcome<'_>, _: &mut RunObserver| {

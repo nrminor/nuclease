@@ -230,30 +230,28 @@ impl ReadTransform for AdapterTrim {
         "trim_adapters"
     }
 
-    fn apply<'a>(&self, record: RecordView<'a>, _arena: &'a TransformArena) -> TransformResult<'a> {
-        assert_eq!(
-            record.sequence().len(),
-            record.quality().len(),
-            "adapter trimming requires equal sequence and quality lengths"
-        );
+    fn apply<'a>(
+        &self,
+        record: RecordView<'a>,
+        _arena: &'a TransformArena,
+    ) -> crate::error::Result<TransformResult<'a>> {
+        record.validate_lengths()?;
 
         let matcher = self.default_matcher();
         let Some(trim_end) = matcher.find_trim_end(record.sequence()) else {
-            return TransformResult {
+            return Ok(TransformResult {
                 record,
                 applied: false,
-            };
+            });
         };
 
-        TransformResult {
-            record: record
-                .with_sequence_and_quality(
-                    &record.sequence()[..trim_end],
-                    &record.quality()[..trim_end],
-                )
-                .expect("adapter trimming should preserve equal sequence and quality lengths"),
+        Ok(TransformResult {
+            record: record.with_sequence_and_quality(
+                &record.sequence()[..trim_end],
+                &record.quality()[..trim_end],
+            )?,
             applied: true,
-        }
+        })
     }
 }
 
@@ -275,7 +273,27 @@ impl<T> TrimAdaptersTransform for T where T: BuildPlan {}
 
 #[cfg(test)]
 mod tests {
-    use super::{AdapterMatcher, catalogs};
+    use super::{AdapterMatcher, AdapterTrim, catalogs};
+    use crate::{
+        error::{InternalError, RunError},
+        plan::{ReadTransform, TransformArena},
+        record::RecordView,
+    };
+
+    #[test]
+    fn adapter_trim_reports_mismatched_lengths() {
+        let trim = AdapterTrim::new(&catalogs::illumina::ILLUMINA_TRUSEQ);
+        let arena = TransformArena::new();
+        let malformed = RecordView::new(b"read1", b"ACGT", b"III");
+        assert!(matches!(
+            trim.apply(malformed, &arena),
+            Err(RunError::Internal(InternalError::ReplacementLength {
+                sequence_len: 4,
+                quality_len: 3,
+                ..
+            }))
+        ));
+    }
 
     #[test]
     fn overlap_match_prefers_longest_valid_candidate() {

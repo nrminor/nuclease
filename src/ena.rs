@@ -345,11 +345,15 @@ fn parse_md5_bytes(accession: &Accession, value: &str) -> Result<[u8; 16]> {
         ));
     }
     let mut digest = [0_u8; 16];
-    for (output, pair) in digest
-        .iter_mut()
-        .zip(value.as_bytes().as_chunks::<2>().0.iter())
-    {
-        let pair = std::str::from_utf8(pair).expect("validated ASCII MD5 bytes must be UTF-8");
+    for (index, output) in digest.iter_mut().enumerate() {
+        let pair = value.get(index * 2..index * 2 + 2).ok_or_else(|| {
+            indeterminate_metadata_error(
+                accession,
+                EnaMetadataProblem::InvalidMd5Shape {
+                    value: value.to_owned(),
+                },
+            )
+        })?;
         *output = u8::from_str_radix(pair, 16).map_err(|source| {
             indeterminate_metadata_error(
                 accession,
@@ -523,7 +527,7 @@ impl EnaStream {
             .http
             .get(self.fastq.url.clone())
             .header(ACCEPT_ENCODING, "identity");
-        if self.compressed_offset > 0 {
+        let expected = if self.compressed_offset > 0 {
             // Range offsets count compressed bytes already delivered to the consumer, not bytes
             // merely prefetched from an HTTP response during validation.
             let etag = self.etag.as_ref().ok_or_else(|| {
@@ -541,21 +545,14 @@ impl EnaStream {
             request = request
                 .header(RANGE, format!("bytes={}-", self.compressed_offset))
                 .header(IF_RANGE, etag.as_header_value().clone());
-        }
+            Some(etag)
+        } else {
+            None
+        };
 
         let response = request.send().map_err(io::Error::other)?;
         self.final_url = Some(response.url().clone());
-        if self.compressed_offset == 0 {
-            let body = ActiveResponse::initial(response, &self.fastq)?;
-            let etag = body.strong_etag();
-
-            self.etag = etag;
-            self.body = Some(body);
-        } else {
-            let expected = self
-                .etag
-                .as_ref()
-                .expect("nonzero ENA resume should retain a strong ETag");
+        if let Some(expected) = expected {
             let body = ActiveResponse::resumed(
                 response,
                 &self.fastq,
@@ -563,6 +560,12 @@ impl EnaStream {
                 self.reconnects,
                 expected,
             )?;
+            self.body = Some(body);
+        } else {
+            let body = ActiveResponse::initial(response, &self.fastq)?;
+            let etag = body.strong_etag();
+
+            self.etag = etag;
             self.body = Some(body);
         }
         Ok(())

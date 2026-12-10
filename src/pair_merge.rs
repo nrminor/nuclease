@@ -191,6 +191,9 @@ mod tests {
             .build()
             .expect("default libpairassembly configuration should build");
         let mut observer = RunObserver::new("test".to_owned());
+        merge
+            .bind(&mut observer)
+            .expect("a fresh execution should initialize an unused observer");
         let mut seen = false;
         merge
             .execute(

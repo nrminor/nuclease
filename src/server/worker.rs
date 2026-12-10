@@ -496,6 +496,13 @@ mod tests {
 
                 assert!(summary.reads_seen > 0);
                 assert_eq!(summary.bases_seen, summary.reads_seen * 2);
+                let plan = summary.plan.as_ref().expect("registered plan");
+                assert!(!plan.drained());
+                if sort {
+                    assert_eq!(plan.stages().len(), 1);
+                    assert!(plan.stages()[0].entered().units() > 0);
+                    assert_eq!(plan.stages()[0].emitted().units(), 0);
+                }
 
                 if layout == "interleaved-paired" {
                     let pairs_seen = summary
@@ -559,6 +566,7 @@ mod tests {
                 assert_eq!(summary.reads_seen, 2);
                 assert_eq!(summary.reads_emitted, 2);
                 assert_eq!(summary.bases_seen, 4);
+                assert!(summary.plan.as_ref().expect("registered plan").drained());
                 assert!(control.check().is_err());
                 assert!(evidence.dropped_cancelled.load(Ordering::Relaxed));
                 assert_eq!(evidence.flushes.load(Ordering::Relaxed), 1);

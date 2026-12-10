@@ -231,6 +231,12 @@ fn check_history(settings: &Settings, history: &[Unit]) {
     drop(recipe);
     let mut first_observer = RunObserver::new("forward".to_owned());
     let mut second_observer = RunObserver::new("reverse".to_owned());
+    first
+        .bind(&mut first_observer)
+        .expect("a fresh execution should initialize an unused observer");
+    second
+        .bind(&mut second_observer)
+        .expect("a fresh execution should initialize an unused observer");
     for (forward, reverse) in history.iter().zip(history.iter().rev()) {
         check_unit(&mut first, &mut first_observer, settings, forward);
         check_unit(&mut second, &mut second_observer, settings, reverse);
