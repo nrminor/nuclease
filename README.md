@@ -125,9 +125,13 @@ Spillover supplies the external sorting and adjacent deduplication. Its accelera
 
 Duplicate identity ignores names and qualities: one exact sequence for singles, or the ordered `(R1 sequence, R2 sequence)` for pairs. There is no case folding, reverse-complement equivalence, mate swapping, or UMI/PCR duplicate inference. The first sorted complete representative survives, not necessarily the first input or the highest-quality record. Input order and equal-key stability are not preserved. Trimming and filtering happen before sorting and deduplication, so trimming can create duplicates. Duplicate removals appear under the `duplicate` rejection reason; removing a complete pair contributes two rejected reads and one rejected pair, not a suppressed mate.
 
-The default modeled sorting budget is 1024 MiB. `--sort-memory-mib` accepts a positive integer and is **not a process-RSS cap**: parser/output buffers, merge cursors, retained capacity, and oversized records can add memory beyond it. `--sort-temp-dir` selects the spill directory; otherwise Spillover chooses the default temporary location. Neither setting is a disk-space limit or crash-recovery guarantee. Sorting delays output until input has been consumed; temporary-file and downstream failures remain fatal, and partial output from a failed run is not complete.
+Three options require `--sort` or `--dedup`:
 
-Temporary sort runs use Zstd by default to save disk space. Use `--sort-spill-compression` to choose `zstd`, `lz4`, `snappy`, or `none`. Compression costs CPU time even when the input fits in memory, because a nonempty sort still writes a final run. This setting does not change the output file's encoding. All three sorting resource options require `--sort` or `--dedup`.
+- `--sort-memory-mib`: sorting budget in MiB (positive integer, default 1024), **not a process memory limit**.
+- `--sort-temp-dir`: directory for temporary runs (default: system temp directory).
+- `--sort-spill-compression`: `zstd` (default), `lz4`, `snappy`, or `none`. Does not affect output encoding.
+
+Sorting uses temporary storage even when all reads fit in memory. Output starts after input ends. Discard partial output on failure.
 
 Sorting and deduplication accept singles, complete pairs, and paired streams containing singles produced by preprocessing. They can be combined with `--merge-pairs` using single-stream output. Complete pairs remain atomic; a single never duplicates a complete pair, even when its sequence matches one mate. Singles are compared by sequence regardless of how they were produced.
 
@@ -212,7 +216,7 @@ The file accepts top-level `listen` and `scratch_dir`, an `[indexes]` label-to-p
 
 Buffer and sorting budgets are **not hard RSS or scratch-disk limits**. Indexes, parser and codec buffers, spill metadata, and merge work consume additional resources. Configure process-memory containment and a quota-limited scratch volume for deployment. Cancellation is cooperative: an ongoing dependency sort, spill, merge, or classification operation may delay it. The instance stays occupied until the worker actually exits and scratch cleanup completes.
 
-The server defaults to system temporary storage and compresses sort runs with Zstd; use a dedicated `scratch_dir` for an operated instance. Normal completion and cancellation check scratch cleanup. A cleanup failure remains visible and blocks further admission; investigate it before restarting. Crashes or aborts can leave `nuclease-*` scratch directories. With that instance stopped and its workers gone, inspect and remove only directories known to belong to it. Startup does not automatically sweep leftovers.
+The server compresses sort runs with Zstd. Set `scratch_dir` to override the system temp directory. Failed cleanup blocks new runs. After a crash, stop the server before removing its leftover `nuclease-*` directories. Startup leaves them untouched.
 
 Authentication, authorization, and TLS belong at a trusted reverse proxy or equivalent infrastructure. Do not expose the unauthenticated listener directly. Disable request and response buffering and configure proxy body limits/timeouts for concurrent, long-lived streams.
 
@@ -455,7 +459,7 @@ In both cases, the following steps are all that's needed to do new things in `nu
 
 Read-set operations are the advanced extension point for work that retains, reorders, or emits groups of units. A stateful filter that decides immediately about the current read or pair can still use the simpler per-unit interfaces above. These are internal extension interfaces, not a published library API.
 
-The authoring model stays the same: put reusable configuration in a definition, implement `PrepareExecutionStep<dyn ReadSetTransform>` to create a fresh owned worker, and insert it with `.read_set_transform(definition)`. Compilation preserves surrounding per-unit chains and prepares independent workers for each execution. See [`SortConfig` and its worker](src/sort/mod.rs) for a complete implementation using upstream storage rather than a local sorting engine.
+Implement `PrepareExecutionStep<dyn ReadSetTransform>` on a reusable definition to create a fresh worker per execution. Add it with `.read_set_transform(definition)`. See [`SortConfig` and its worker](src/sort/mod.rs).
 
 ```rust
 trait ReadSetTransform: Send + 'static {
