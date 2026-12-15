@@ -110,6 +110,18 @@ run = "cargo build --release --locked"
 description = "Build the server-enabled release binary"
 run = "cargo build --release --locked --features server"
 
+[tasks.bench]
+description = "Fetch or prepare benchmark inputs, time Nuclease, or replay a report (bench -- --help)"
+run = "cargo run --quiet --locked --release --manifest-path benches/Cargo.toml --"
+
+[tasks.bench-check]
+description = "Format-check, lint and test the standalone benchmark suite without fetching data"
+run = [
+  "cargo fmt --manifest-path benches/Cargo.toml --all -- --check",
+  "cargo clippy --manifest-path benches/Cargo.toml --locked --all-targets -- -D warnings",
+  "cargo nextest run --manifest-path benches/Cargo.toml --locked",
+]
+
 [tasks.check-compile]
 description = "Check all targets and features without building artifacts"
 run = "cargo check --all-targets --all-features"

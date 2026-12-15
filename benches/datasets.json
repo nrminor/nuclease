@@ -1,0 +1,26 @@
+[
+  {
+    "name": "amplicon_overlap",
+    "accession": "DRR013320",
+    "ena_directory": "https://ftp.sra.ebi.ac.uk/vol1/fastq/DRR013/DRR013320",
+    "pairs": 100000,
+    "raw_md5": ["bc75d2b7a629ba210b6dfc506e78dba3", "9a78d252f4f370f8ecd422cce9f05ce7"],
+    "decoded_sha256": [
+      "a9b25f6cce2285d0ec7ff68dfe96cba06474c3901c42b0471285c3138631e38c",
+      "d7f6f9019c4c9b6382c9cbf30f5b21e34881abfcdf9cf038682c4496c4e9943a"
+    ],
+    "output_sha256": "f94e8115d8a4636f610ef4de05a6674928586195c8726036922a27dd74df11f3"
+  },
+  {
+    "name": "wgs_low_overlap",
+    "accession": "DRR002055",
+    "ena_directory": "https://ftp.sra.ebi.ac.uk/vol1/fastq/DRR002/DRR002055",
+    "pairs": 100000,
+    "raw_md5": ["5b2b943a5cecf15dfa5dc5c3a6e04233", "0579b0eaecc5d6c14d437a677dcb8c6e"],
+    "decoded_sha256": [
+      "c410196e26aed115af5ddd1fb14ea68851558f9c2f134a4740c768585db7c86b",
+      "4d47784c7ec1c857703e7a14b2f1b8a076d17e7b4284202d8e558af779b3bdaa"
+    ],
+    "output_sha256": "c1691ff3c59f10522446e640430d0261acc4cb3bf77d1f6fdfad31df2db65551"
+  }
+]

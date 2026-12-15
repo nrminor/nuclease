@@ -65,3 +65,10 @@
 !tests/fixtures/proptest/
 !tests/fixtures/proptest/**/
 !tests/fixtures/proptest/**/*.txt
+
+!/benches/
+!/benches/Cargo.toml
+!/benches/Cargo.lock
+!/benches/datasets.json
+!/benches/src/
+!/benches/src/*.rs
