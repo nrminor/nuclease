@@ -412,6 +412,12 @@ fn prepare_index(index: &SelectionIndex) -> Result<FilterKernel> {
 }
 
 impl PrepareExecutionStep for MinimizerFilter {
+    // Only immutable indexes are shared. Each Deacon kernel owns its scratch
+    // and resets classification state for each read or pair.
+    fn independent(&self) -> bool {
+        true
+    }
+
     fn prepare(&self) -> Result<Box<dyn ExecutionStep>> {
         Ok(Box::new(FilterStep(MinimizerWorker {
             enrich: self.enrich.as_ref().map(prepare_index).transpose()?,

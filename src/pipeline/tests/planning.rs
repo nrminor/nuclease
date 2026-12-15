@@ -122,6 +122,43 @@ fn prepared_selection_must_match_independent_json_settings() -> Result<()> {
 }
 
 #[test]
+fn repeated_split_batches_keep_selection_decisions_pair_atomic() -> Result<()> {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/deacon-0.19.1");
+    let settings = serde_json::from_str(r#"{"enrich_min_hits":1,"min_length":1}"#)?;
+    let hit = RecordView::new(b"pair", b"AAAAAAAAA", b"IIIIIIIII");
+    let miss = RecordView::new(b"pair", b"CCCCCCCCC", b"IIIIIIIII");
+    let pairs =
+        [hit, miss, miss].map(|r| RecordPair::try_new(r.into(), miss.into()).expect("mates"));
+    let batch = pairs.repeat(100);
+
+    for name in ["exact-k7-w3.idx", "fuse32-k7-w3.pidx"] {
+        let index = fixtures.join(name);
+        let selection =
+            MinimizerFilter::load(Some(&index), 1, None, 2, SelectionPolicy::DepletionVeto)?;
+        let mut plan = build_plan(&settings, RunLayout::Paired, selection.as_ref(), None)?;
+        let mut observer = RunObserver::new(name.into());
+        plan.bind(&mut observer)?;
+        let mut emitted = Vec::new();
+        let mut sink = |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+            emitted.push(outcome.emitted().count());
+            Ok(())
+        };
+        let mut parallel = plan.parallel(2)?.expect("independent selection");
+        for _ in 0..2 {
+            parallel.execute(&batch, &mut observer, &mut sink, |_| {})?;
+        }
+        drop(parallel);
+        plan.finish(&mut observer, &mut sink)?;
+
+        assert_eq!(emitted, [2, 0, 0].repeat(200), "{name}");
+        let selection = &observer.plan().expect("bound plan").stages()[0];
+        assert_eq!(selection.entered().units(), 600);
+        assert_eq!(selection.emitted().units(), 200);
+    }
+    Ok(())
+}
+
+#[test]
 fn prepared_selection_must_match_two_index_policy() -> Result<()> {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/deacon-0.19.1");
     let selection = MinimizerFilter::load(
