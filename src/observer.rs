@@ -704,6 +704,13 @@ impl RunObserver {
         self.invalid_input.install_report(report);
     }
 
+    /// A complete physical pair, whether or not it passes validation.
+    pub(crate) fn record_pair(&mut self, left_bases: usize, right_bases: usize) {
+        self.pairs_seen += 1;
+        self.record_seen(left_bases);
+        self.record_seen(right_bases);
+    }
+
     /// Increment counters for one observed record of `bases` length.
     pub fn record_seen(&mut self, bases: usize) {
         self.reads_seen += 1;
@@ -722,10 +729,19 @@ impl RunObserver {
         self.bases_emitted += bases as u64;
     }
 
-    /// Increment the rejected-record counter for one stable rejection code.
-    pub fn record_rejected(&mut self, code: &'static str) {
-        self.reads_rejected += 1;
-        *self.rejection_counts.entry(code).or_default() += 1;
+    /// Count all reads rejected by one decision, or leave both totals unchanged.
+    pub(crate) fn record_rejected(&mut self, code: &'static str, reads: u64) -> Result<()> {
+        let overflow = || InternalError::PlanInvariant {
+            detail: format!("{code} rejection count overflow"),
+        };
+        let total = self
+            .reads_rejected
+            .checked_add(reads)
+            .ok_or_else(overflow)?;
+        let count = self.rejection_counts.entry(code).or_default();
+        *count = count.checked_add(reads).ok_or_else(overflow)?;
+        self.reads_rejected = total;
+        Ok(())
     }
 
     /// Increment the emitted paired-record counter.
@@ -749,27 +765,14 @@ impl RunObserver {
         if units == 0 {
             return Ok(());
         }
-        let overflow = || InternalError::PlanInvariant {
-            detail: "duplicate rejection count overflow".to_owned(),
-        };
-        let reads_rejected = self
-            .reads_rejected
-            .checked_add(reads)
-            .ok_or_else(overflow)?;
         let pairs_rejected = self
             .pairs_rejected
             .checked_add(if paired { units } else { 0 })
-            .ok_or_else(overflow)?;
-        let reason_count = self
-            .rejection_counts
-            .get("duplicate")
-            .copied()
-            .unwrap_or(0)
-            .checked_add(reads)
-            .ok_or_else(overflow)?;
-        self.reads_rejected = reads_rejected;
+            .ok_or_else(|| InternalError::PlanInvariant {
+                detail: "duplicate rejection count overflow".to_owned(),
+            })?;
+        self.record_rejected("duplicate", reads)?;
         self.pairs_rejected = pairs_rejected;
-        self.rejection_counts.insert("duplicate", reason_count);
         Ok(())
     }
 

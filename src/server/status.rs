@@ -134,7 +134,7 @@ mod tests {
         plan::Execute,
         record::RecordCounts,
         report::{IngressMode, RunContext, RunLayout, RunSummary},
-        sort::SortConfig,
+        sort::SortResources,
     };
 
     use super::{ApiError, MESSAGE_BYTES, Phase, ProcessingReport, RunStatus, STATUS_BYTES};
@@ -248,12 +248,7 @@ mod tests {
             .build(&[])
             .expect("selection")
             .expect("enabled selection");
-        let sorting = SortConfig {
-            paired: true,
-            memory_budget: 1024 * 1024,
-            temp_dir: None,
-            dedup: true,
-        };
+        let sorting = SortResources::new(1024 * 1024, None);
         let mut plan = build_plan(
             &settings,
             RunLayout::Paired,

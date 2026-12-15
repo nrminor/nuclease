@@ -112,6 +112,10 @@ impl PairTransform for MergePairsWorker {
 }
 
 impl PrepareExecutionStep for MergePairs {
+    fn independent(&self) -> bool {
+        true
+    }
+
     fn prepare(&self) -> Result<Box<dyn crate::plan::ExecutionStep>> {
         Ok(Box::new(PairTransformStep(MergePairsWorker::new(
             self.config,
@@ -172,12 +176,12 @@ mod tests {
 
     fn pair() -> RecordPair<'static> {
         let left = RecordView::new(
-            b"read-1/1",
+            b"read-1/1\tcomment/2",
             b"ACGTTGCAGTACGATCGTACGGAATTCGCCGATGACTGACCTAGGTCAGTACGATC",
             b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
         );
         let right = RecordView::new(
-            b"read-1/2",
+            b"read-1/2 comment/1",
             b"GATCGTACTGACCTAGGTCAGTCATCGGCGAATTCCGTACGATCGTACTGCAACGT",
             b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
         );

@@ -29,6 +29,16 @@
 
 !src/
 !src/*.rs
+!src/sort/
+!src/sort/*.rs
+!src/sort/tests/
+!src/sort/tests/*.rs
+!src/pipeline/
+!src/pipeline/**/
+!src/pipeline/**/*.rs
+!src/plan/
+!src/plan/**/
+!src/plan/**/*.rs
 !src/server/
 !src/server/config.rs
 !src/server/input.rs
@@ -65,3 +75,10 @@
 !tests/fixtures/proptest/
 !tests/fixtures/proptest/**/
 !tests/fixtures/proptest/**/*.txt
+
+!/benches/
+!/benches/Cargo.toml
+!/benches/Cargo.lock
+!/benches/datasets.json
+!/benches/src/
+!/benches/src/*.rs

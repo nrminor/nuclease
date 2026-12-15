@@ -480,6 +480,7 @@ fn explicit_unused_parameters_warn_without_overriding_prebuilt_parameters() {
         "{stderr}"
     );
     for args in [
+        vec!["--index-kmer-length", "0"],
         vec!["--index-kmer-length", "33"],
         vec!["--index-window-size", "15"],
         vec!["--index-kmer-length", "33", "--index-window-size", "15"],
@@ -493,7 +494,7 @@ fn explicit_unused_parameters_warn_without_overriding_prebuilt_parameters() {
         assert_eq!(output.stdout, implicit.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
         assert!(
-            stderr.contains("warn"),
+            stderr.contains("warn") && stderr.contains("unused"),
             "missing unused-setting warning: {stderr}"
         );
     }

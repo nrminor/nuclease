@@ -552,16 +552,16 @@ fn build_interleaved_paired_handle(
 fn build_split_paired_handle(
     format: OutputFormat,
     encoding: OutputEncoding,
-    r1: &PathBuf,
-    r2: &PathBuf,
+    r1: &Path,
+    r2: &Path,
 ) -> Result<PairedOutputHandle> {
     let left_destination = OutputDestination::MateFile {
         mate: crate::record::MateSide::Left,
-        path: r1.clone(),
+        path: r1.to_path_buf(),
     };
     let right_destination = OutputDestination::MateFile {
         mate: crate::record::MateSide::Right,
-        path: r2.clone(),
+        path: r2.to_path_buf(),
     };
     let left = OutputStream::file(r1, left_destination, format, encoding)?;
     let right = OutputStream::file(r2, right_destination, format, encoding)?;
@@ -814,7 +814,7 @@ impl FinishableWrite for GzEncoder<BufWriter<io::Stdout>> {
 impl FinishableWrite for GzEncoder<BufWriter<File>> {
     fn finish(mut self: Box<Self>) -> io::Result<()> {
         self.try_finish()?;
-        Ok(())
+        self.get_mut().flush()
     }
 }
 
@@ -919,15 +919,19 @@ impl OutputStream {
     }
 
     fn file(
-        path: &PathBuf,
+        path: &Path,
         destination: OutputDestination,
         format: OutputFormat,
         encoding: OutputEncoding,
     ) -> Result<Self> {
-        let writer = finalizable_file_writer(path, &destination, encoding)?;
+        let file = File::create(path).map_err(|source| IoError::CreateOutput {
+            destination: destination.clone(),
+            encoding: encoding.label(),
+            source,
+        })?;
 
         Ok(Self {
-            writer,
+            writer: finalizable_file_writer(file, encoding),
             format,
             destination,
         })
@@ -1114,25 +1118,13 @@ fn finalizable_stdout_writer(encoding: OutputEncoding) -> Box<dyn FinishableWrit
 }
 
 /// Construct a file-backed writer with the requested output encoding.
-///
-/// # Errors
-///
-/// Returns an error when the target file cannot be created.
-fn finalizable_file_writer(
-    path: &PathBuf,
-    destination: &OutputDestination,
-    encoding: OutputEncoding,
-) -> Result<Box<dyn FinishableWrite>> {
-    let file = File::create(path).map_err(|source| IoError::CreateOutput {
-        destination: destination.clone(),
-        encoding: encoding.label(),
-        source,
-    })?;
-    let writer = BufWriter::new(file);
+fn finalizable_file_writer(file: File, encoding: OutputEncoding) -> Box<dyn FinishableWrite> {
+    const FILE_BUFFER_BYTES: usize = 256 * 1024;
+    let writer = BufWriter::with_capacity(FILE_BUFFER_BYTES, file);
 
     match encoding {
-        OutputEncoding::Plain => Ok(Box::new(writer)),
-        OutputEncoding::Gzip => Ok(Box::new(GzEncoder::new(writer, Compression::default()))),
+        OutputEncoding::Plain => Box::new(writer),
+        OutputEncoding::Gzip => Box::new(GzEncoder::new(writer, Compression::default())),
     }
 }
 
@@ -1425,6 +1417,36 @@ mod tests {
                 source,
             }) if observed == destination && source.kind() == io::ErrorKind::StorageFull
         ));
+    }
+
+    #[test]
+    fn file_finish_reports_buffered_write_failures_for_plain_and_gzip() -> Result<()> {
+        let temp = tempdir()?;
+        let path = temp.path().join("out");
+        fs::write(&path, b"")?;
+        let destination = OutputDestination::File(path.clone());
+
+        for encoding in [OutputEncoding::Plain, OutputEncoding::Gzip] {
+            // A read-only handle accepts no writes, but a small record fits in the buffer.
+            let file = fs::File::open(&path)?;
+            let mut handle = OutputStream {
+                writer: super::finalizable_file_writer(file, encoding),
+                format: OutputFormat::Fastq,
+                destination: destination.clone(),
+            }
+            .single();
+            handle.write_record(RecordView::new(b"read", b"AC", b"II"))?;
+
+            let error = handle
+                .finish()
+                .expect_err("buffered output must reach the file");
+            assert!(matches!(
+                error,
+                RunError::Io(IoError::FinalizeOutput { destination: observed, .. })
+                    if observed == destination
+            ));
+        }
+        Ok(())
     }
 
     #[test]

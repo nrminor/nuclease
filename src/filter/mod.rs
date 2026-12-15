@@ -49,6 +49,10 @@ impl ReadFilter for MaxNs {
 }
 
 impl PrepareExecutionStep for MaxNs {
+    fn independent(&self) -> bool {
+        true
+    }
+
     fn prepare(&self) -> crate::error::Result<Box<dyn crate::plan::ExecutionStep>> {
         Ok(Box::new(FilterStep(Self::new(self.max_ns))))
     }
@@ -102,6 +106,10 @@ impl ReadFilter for MinLength {
 }
 
 impl PrepareExecutionStep for MinLength {
+    fn independent(&self) -> bool {
+        true
+    }
+
     fn prepare(&self) -> crate::error::Result<Box<dyn crate::plan::ExecutionStep>> {
         Ok(Box::new(FilterStep(Self::new(self.min_length))))
     }
@@ -167,6 +175,10 @@ impl ReadFilter for MinMeanQuality {
 }
 
 impl PrepareExecutionStep for MinMeanQuality {
+    fn independent(&self) -> bool {
+        true
+    }
+
     fn prepare(&self) -> crate::error::Result<Box<dyn crate::plan::ExecutionStep>> {
         Ok(Box::new(FilterStep(Self::new(self.min_mean_q))))
     }
@@ -211,8 +223,7 @@ impl ReadFilter for MinEntropy {
     type Reason = LowEntropy;
 
     fn evaluate(&mut self, record: &RecordView<'_>) -> Result<(), Self::Reason> {
-        let observed = shannon_entropy(record.sequence());
-        if observed < self.min_entropy {
+        if self.min_entropy > 0.0 && shannon_entropy(record.sequence()) < self.min_entropy {
             Err(LowEntropy {})
         } else {
             Ok(())
@@ -221,6 +232,10 @@ impl ReadFilter for MinEntropy {
 }
 
 impl PrepareExecutionStep for MinEntropy {
+    fn independent(&self) -> bool {
+        true
+    }
+
     fn prepare(&self) -> crate::error::Result<Box<dyn crate::plan::ExecutionStep>> {
         Ok(Box::new(FilterStep(Self::new(self.min_entropy))))
     }

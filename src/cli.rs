@@ -2,6 +2,7 @@
 
 use std::{
     io::{self, IsTerminal},
+    num::NonZeroUsize,
     path::PathBuf,
 };
 
@@ -18,9 +19,10 @@ use tracing_subscriber::EnvFilter;
 use crate::{
     config::ProcessingSettings,
     ena::Accession,
-    error::{InternalError, Result},
+    error::{InternalError, Result, UsageError},
     output::{OutputArgs, OutputEncoding, OutputFormat},
     progress::ProgressMode,
+    sort::{SortResources, SpillCompression},
 };
 
 pub const INFO: &str = r"
@@ -205,6 +207,10 @@ and verifies files that are read to completion. Use -v to show reconnects."
     #[command(flatten)]
     pub sorting: SortArgs,
 
+    /// Split-file pipeline resources.
+    #[command(flatten)]
+    pub split: SplitArgs,
+
     /// Output record format.
     #[arg(
         long,
@@ -288,22 +294,64 @@ and verifies files that are read to completion. Use -v to show reconnects."
     pub quiet: u8,
 }
 
+/// Per-run ceilings for the split-file pipeline, not scientific settings.
+#[derive(Clone, Copy, Debug, Default, Args)]
+#[group(requires = "in1", conflicts_with_all = ["input", "ena"])]
+pub struct SplitArgs {
+    /// Pipeline thread ceiling, including readers and caller. Defaults to half the available
+    /// CPUs rounded down, capped at 7. Never exceeds available CPUs. Below 4 runs serially.
+    ///
+    /// Only regular split files and independent plans can run in parallel.
+    /// Use 1 to disable parallel read-ahead. A reader parsing a large record
+    /// can delay cancellation until it finishes that record.
+    #[arg(long, help_heading = "Split files", value_name = "N")]
+    pub pipeline_threads: Option<NonZeroUsize>,
+
+    /// Parallel input only: recycled buffers per file (1–8, default 2).
+    #[arg(long, help_heading = "Split files", value_name = "N",
+        value_parser = clap::value_parser!(u8).range(1..=8))]
+    pub read_buffers: Option<u8>,
+
+    /// Parallel input only: ordinary payload per buffer in MiB (1–64, default 2).
+    ///
+    /// This is not a memory limit. Parser storage, temporary copies of oversized
+    /// records and computation scratch are separate.
+    #[arg(long, help_heading = "Split files", value_name = "MIB",
+        value_parser = clap::value_parser!(u8).range(1..=64))]
+    pub read_buffer_mib: Option<u8>,
+
+    /// Parallel input only: records per buffer (1–65535, default 4096).
+    #[arg(long, help_heading = "Split files", value_name = "N",
+        value_parser = clap::value_parser!(u16).range(1..))]
+    pub read_buffer_records: Option<u16>,
+}
+
 /// Resource overrides for explicitly requested whole-read-set operations.
-#[derive(Clone, Debug, Default, Args)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Args)]
 pub struct SortArgs {
     /// Modeled sorting memory budget in MiB (default 1024), not a process-RSS cap.
-    #[arg(long, requires = "set_operations", value_parser = parse_sort_memory_mib,
+    #[arg(long = "sort-memory-mib", requires = "set_operations", value_parser = parse_sort_memory_mib,
         help_heading = "Sorting", value_name = "MIB")]
-    pub sort_memory_mib: Option<usize>,
+    pub memory_mib: Option<usize>,
 
     /// Directory for sorting spill files (default: upstream temporary directory).
     #[arg(
-        long,
+        long = "sort-temp-dir",
         requires = "set_operations",
         help_heading = "Sorting",
         value_name = "PATH"
     )]
-    pub sort_temp_dir: Option<PathBuf>,
+    pub temp_dir: Option<PathBuf>,
+
+    /// Compression for temporary sort runs only (default: zstd). Does not affect output encoding.
+    #[arg(
+        long = "sort-spill-compression",
+        requires = "set_operations",
+        value_enum,
+        help_heading = "Sorting",
+        value_name = "CODEC"
+    )]
+    pub spill_compression: Option<SpillCompression>,
 }
 
 fn parse_sort_memory_mib(value: &str) -> std::result::Result<usize, String> {
@@ -413,6 +461,30 @@ impl Cli {
         }
     }
 
+    /// Resolve storage overrides only when the plan calls for a sort.
+    pub(crate) fn sort_resources(&self) -> Result<Option<SortResources>> {
+        if !self.processing.sort && !self.processing.dedup {
+            return if self.sorting == SortArgs::default() {
+                Ok(None)
+            } else {
+                Err(UsageError::SortResourcesWithoutOperation.into())
+            };
+        }
+
+        let memory_budget = self
+            .sorting
+            .memory_mib
+            .unwrap_or(1024)
+            .checked_mul(1024 * 1024)
+            .filter(|bytes| *bytes > 0)
+            .ok_or(UsageError::SortMemoryBudget)?;
+        let mut resources = SortResources::new(memory_budget, self.sorting.temp_dir.clone());
+        if let Some(compression) = self.sorting.spill_compression {
+            resources.compression = compression;
+        }
+        Ok(Some(resources))
+    }
+
     /// Convert CLI output flags into raw output arguments for typestate resolution.
     pub fn output_args(&self) -> OutputArgs {
         OutputArgs::new(
@@ -439,6 +511,7 @@ mod tests {
         ena::Accession,
         output::{OutputEncoding, OutputFormat},
         progress::ProgressMode,
+        sort::SpillCompression,
     };
 
     fn base_cli() -> Cli {
@@ -459,6 +532,7 @@ mod tests {
             in2: None,
             processing: ProcessingSettings::default(),
             sorting: super::SortArgs::default(),
+            split: super::SplitArgs::default(),
             output_format: OutputFormat::Fastq,
             output_encoding: None,
             out: None,
@@ -520,11 +594,31 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_controls_require_split_inputs_and_positive_bounded_values() {
+        let split = ["nuclease", "--in1", "left.fq", "--in2", "right.fq"];
+        for (flag, valid, invalid) in [
+            ("--pipeline-threads", "1", "-1"),
+            ("--read-buffers", "8", "9"),
+            ("--read-buffer-mib", "64", "65"),
+            ("--read-buffer-records", "65535", "65536"),
+        ] {
+            let parse = |n| Cli::try_parse_from(split.into_iter().chain([flag, n]));
+            assert!(parse(valid).is_ok(), "{flag} {valid}");
+            assert!(parse("0").is_err(), "{flag} 0");
+            assert!(parse(invalid).is_err(), "{flag} {invalid}");
+            for input in [["--in", "reads.fq"], ["--ena", "SRR35939766"]] {
+                let args = ["nuclease", input[0], input[1], flag, valid];
+                assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+            }
+        }
+    }
+
+    #[test]
     fn sorting_flags_are_explicit_and_resource_overrides_require_them() {
         let ordinary = Cli::try_parse_from(["nuclease", "--in", "reads.fastq"])
             .expect("ordinary invocation parses");
         assert!(!ordinary.processing.sort && !ordinary.processing.dedup);
-        assert_eq!(ordinary.sorting.sort_memory_mib, None);
+        assert_eq!(ordinary.sorting.memory_mib, None);
 
         for flag in ["--sort", "--dedup"] {
             let cli = Cli::try_parse_from([
@@ -538,7 +632,7 @@ mod tests {
                 "/scratch",
             ])
             .expect("either set operation permits resource overrides");
-            assert_eq!(cli.sorting.sort_memory_mib, Some(2048));
+            assert_eq!(cli.sorting.memory_mib, Some(2048));
         }
         assert!(
             Cli::try_parse_from(["nuclease", "--in", "reads.fastq", "--sort", "--dedup",]).is_ok()
@@ -552,6 +646,27 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn sorting_defaults_to_zstd_and_honors_explicit_spill_codecs() -> Result<()> {
+        for (flag, expected) in [
+            (None, SpillCompression::Zstd),
+            (Some("zstd"), SpillCompression::Zstd),
+            (Some("lz4"), SpillCompression::Lz4),
+            (Some("snappy"), SpillCompression::Snappy),
+            (Some("none"), SpillCompression::None),
+        ] {
+            let mut args = vec!["nuclease", "--in", "reads.fastq", "--sort"];
+            if let Some(value) = flag {
+                args.extend(["--sort-spill-compression", value]);
+            }
+            let resources = Cli::try_parse_from(args)?
+                .sort_resources()?
+                .expect("sort requested");
+            assert_eq!(resources.compression, expected);
+        }
+        Ok(())
     }
 
     #[test]
@@ -622,6 +737,7 @@ mod tests {
             in2: None,
             processing: ProcessingSettings::default(),
             sorting: super::SortArgs::default(),
+            split: super::SplitArgs::default(),
             output_format: OutputFormat::Fastq,
             output_encoding: Some(OutputEncoding::Plain),
             out: None,
@@ -658,6 +774,7 @@ mod tests {
             in2: Some(PathBuf::from("reads_2.fastq.gz")),
             processing: ProcessingSettings::default(),
             sorting: super::SortArgs::default(),
+            split: super::SplitArgs::default(),
             output_format: OutputFormat::Fastq,
             output_encoding: Some(OutputEncoding::Plain),
             out: None,

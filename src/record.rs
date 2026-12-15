@@ -300,38 +300,29 @@ impl<'record> RecordPair<'record> {
             (false, false) => {}
         }
 
-        let left_token = left
-            .header()
-            .split(u8::is_ascii_whitespace)
-            .next()
-            .unwrap_or(left.header());
-        let right_token = right
-            .header()
-            .split(u8::is_ascii_whitespace)
-            .next()
-            .unwrap_or(right.header());
-
-        match (left_token.ends_with(b"/2"), right_token.ends_with(b"/1")) {
-            (true, true) => {
+        let (left_key, left_side) = left.pair_key_and_side();
+        let (right_key, right_side) = right.pair_key_and_side();
+        match (left_side, right_side) {
+            (Some(MateSide::Right), Some(MateSide::Left)) => {
                 return Err(PairConstructionError::BothHeadersContradictPositions {
                     left_header: HeaderExcerpt::capture(left.header()),
                     right_header: HeaderExcerpt::capture(right.header()),
                 });
             }
-            (true, false) => {
+            (Some(MateSide::Right), _) => {
                 return Err(PairConstructionError::LeftHeaderClaimsRight {
                     header: HeaderExcerpt::capture(left.header()),
                 });
             }
-            (false, true) => {
+            (_, Some(MateSide::Left)) => {
                 return Err(PairConstructionError::RightHeaderClaimsLeft {
                     header: HeaderExcerpt::capture(right.header()),
                 });
             }
-            (false, false) => {}
+            _ => {}
         }
 
-        if left.pair_key() != right.pair_key() {
+        if left_key != right_key {
             return Err(PairConstructionError::IdentifierMismatch {
                 left_header: HeaderExcerpt::capture(left.header()),
                 right_header: HeaderExcerpt::capture(right.header()),
@@ -466,14 +457,19 @@ impl<'a> RecordView<'a> {
     }
 
     pub(crate) fn pair_key(&self) -> &'a [u8] {
+        self.pair_key_and_side().0
+    }
+
+    fn pair_key_and_side(&self) -> (&'a [u8], Option<MateSide>) {
         let first_token = self
             .header()
             .split(u8::is_ascii_whitespace)
             .next()
             .unwrap_or(self.header());
         match first_token {
-            [prefix @ .., b'/', b'1' | b'2'] => prefix,
-            _ => first_token,
+            [prefix @ .., b'/', b'1'] => (prefix, Some(MateSide::Left)),
+            [prefix @ .., b'/', b'2'] => (prefix, Some(MateSide::Right)),
+            _ => (first_token, None),
         }
     }
 
@@ -636,7 +632,7 @@ mod tests {
     #[test]
     fn pair_construction_validates_headers_before_identifiers() {
         assert!(matches!(
-            pair_error(b"left/2", b"A", b"I", b"right/2", b"T", b"I"),
+            pair_error(b"left/2 comment/1", b"A", b"I", b"right/2", b"T", b"I"),
             PairConstructionError::LeftHeaderClaimsRight { .. }
         ));
     }

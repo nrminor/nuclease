@@ -3,10 +3,12 @@
 use std::{
     fmt::Write as _,
     fs,
+    io::Read as _,
     path::Path,
     process::{Command, Output, Stdio},
 };
 
+use flate2::read::GzDecoder;
 use serde_json::Value;
 use tempfile::tempdir;
 
@@ -430,12 +432,14 @@ fn sort_memory_requires_a_positive_integer_before_any_output_is_opened() {
 }
 
 #[test]
-fn sort_resource_overrides_require_an_explicit_set_operation() {
+fn invalid_sort_resource_combinations_fail_before_opening_output() {
     let temp = tempdir().expect("tempdir");
     let output_path = temp.path().join("output.fastq");
     for args in [
         vec!["--sort-memory-mib", "1"],
         vec!["--sort-temp-dir", temp.path().to_str().expect("path")],
+        vec!["--sort-spill-compression", "none"],
+        vec!["--dedup", "--sort-spill-compression", "gzip"],
     ] {
         fs::write(&output_path, b"sentinel").expect("sentinel");
         let output = nuclease()
@@ -726,6 +730,58 @@ fn forced_spills_match_default_budget_for_sort_and_dedup_and_leave_no_temp_files
 }
 
 #[test]
+fn spill_compression_preserves_representatives_counts_and_gzip_fasta_output() {
+    let temp = tempdir().expect("tempdir");
+    let input = temp.path().join("reads.fastq");
+    let report = temp.path().join("summary.json");
+    let spill = temp.path().join("spill");
+    fs::create_dir(&spill).expect("spill directory");
+    fs::write(&input, spill_fixture()).expect("input");
+    let expected = format!(
+        ">read-0000\n{}\n>read-0001\n{}\n",
+        "A".repeat(2048),
+        "T".repeat(2048)
+    );
+
+    for codec in [
+        None,
+        Some("zstd"),
+        Some("lz4"),
+        Some("snappy"),
+        Some("none"),
+    ] {
+        let mut args = vec![
+            "--dedup",
+            "--sort-memory-mib",
+            "1",
+            "--sort-temp-dir",
+            spill.to_str().expect("path"),
+            "--summary",
+            report.to_str().expect("path"),
+            "--output-format",
+            "fasta",
+            "--output-encoding",
+            "gzip",
+        ];
+        if let Some(codec) = codec {
+            args.extend(["--sort-spill-compression", codec]);
+        }
+        let bytes = successful_stdout(run(&input, &args));
+        let mut fasta = String::new();
+        GzDecoder::new(&bytes[..])
+            .read_to_string(&mut fasta)
+            .expect("valid gzip output");
+        assert_eq!(fasta, expected, "{codec:?}");
+
+        let counts = summary(&report);
+        assert_eq!(counts["reads_emitted"], 2);
+        assert_eq!(counts["reads_rejected"], 598);
+        assert_eq!(counts["rejection_breakdown"][0]["code"], "duplicate");
+        assert_eq!(fs::read_dir(&spill).expect("spill directory").count(), 0);
+    }
+}
+
+#[test]
 fn malformed_input_after_spilling_fails_and_cleans_temporary_runs() {
     let temp = tempdir().expect("tempdir");
     let input = temp.path().join("reads.fastq");
@@ -789,6 +845,8 @@ fn paired_spills_preserve_whole_pairs_and_the_same_dedup_representatives() {
             &[
                 "--paired",
                 flag,
+                "--sort-spill-compression",
+                "none",
                 "--sort-memory-mib",
                 "1",
                 "--sort-temp-dir",
@@ -796,10 +854,27 @@ fn paired_spills_preserve_whole_pairs_and_the_same_dedup_representatives() {
             ],
         ));
         assert!(output == expected, "{flag}: whole-pair spill equivalence");
-        assert_eq!(
-            records(&output).len(),
-            if flag == "--sort" { 600 } else { 8 }
-        );
+        let rows = records(&output);
+        if flag == "--dedup" {
+            // The input is reversed and all qualities tie. Full names decide
+            // which complete pair survives each of (A,C), (A,G), (T,C), (T,G).
+            let names: Vec<_> = rows.iter().filter_map(|row| row.lines().next()).collect();
+            assert_eq!(
+                names,
+                [
+                    "@pair-0000/1",
+                    "@pair-0000/2",
+                    "@pair-0002/1",
+                    "@pair-0002/2",
+                    "@pair-0003/1",
+                    "@pair-0003/2",
+                    "@pair-0001/1",
+                    "@pair-0001/2",
+                ]
+            );
+        } else {
+            assert_eq!(rows.len(), 600);
+        }
         assert_eq!(fs::read_dir(&spill).expect("spill directory").count(), 0);
     }
 }
