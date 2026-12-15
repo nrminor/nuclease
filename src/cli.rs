@@ -2,6 +2,7 @@
 
 use std::{
     io::{self, IsTerminal},
+    num::NonZeroUsize,
     path::PathBuf,
 };
 
@@ -205,6 +206,10 @@ and verifies files that are read to completion. Use -v to show reconnects."
     #[command(flatten)]
     pub sorting: SortArgs,
 
+    /// Split-file pipeline resources.
+    #[command(flatten)]
+    pub split: SplitArgs,
+
     /// Output record format.
     #[arg(
         long,
@@ -286,6 +291,38 @@ and verifies files that are read to completion. Use -v to show reconnects."
     /// Reduce logs and reporting (`-q` = ERROR only, `-qq` = no logs or summary, `-qqq` = fully silent).
     #[arg(short = 'q', long = "quiet", action = ArgAction::Count, help_heading = "Execution")]
     pub quiet: u8,
+}
+
+/// Per-run ceilings for the split-file pipeline, not scientific settings.
+#[derive(Clone, Copy, Debug, Default, Args)]
+#[group(requires = "in1", conflicts_with_all = ["input", "ena"])]
+pub struct SplitArgs {
+    /// Pipeline thread ceiling, including readers and caller. Defaults to half the available
+    /// CPUs rounded down, capped at 7. Never exceeds available CPUs. Below 4 runs serially.
+    ///
+    /// Only regular split files and independent plans can run in parallel.
+    /// Use 1 to disable parallel read-ahead. A reader parsing a large record
+    /// can delay cancellation until it finishes that record.
+    #[arg(long, help_heading = "Split files", value_name = "N")]
+    pub pipeline_threads: Option<NonZeroUsize>,
+
+    /// Parallel input only: recycled buffers per file (1–8, default 2).
+    #[arg(long, help_heading = "Split files", value_name = "N",
+        value_parser = clap::value_parser!(u8).range(1..=8))]
+    pub read_buffers: Option<u8>,
+
+    /// Parallel input only: ordinary payload per buffer in MiB (1–64, default 2).
+    ///
+    /// This is not a memory limit. Parser storage, temporary copies of oversized
+    /// records and computation scratch are separate.
+    #[arg(long, help_heading = "Split files", value_name = "MIB",
+        value_parser = clap::value_parser!(u8).range(1..=64))]
+    pub read_buffer_mib: Option<u8>,
+
+    /// Parallel input only: records per buffer (1–65535, default 4096).
+    #[arg(long, help_heading = "Split files", value_name = "N",
+        value_parser = clap::value_parser!(u16).range(1..))]
+    pub read_buffer_records: Option<u16>,
 }
 
 /// Resource overrides for explicitly requested whole-read-set operations.
@@ -459,6 +496,7 @@ mod tests {
             in2: None,
             processing: ProcessingSettings::default(),
             sorting: super::SortArgs::default(),
+            split: super::SplitArgs::default(),
             output_format: OutputFormat::Fastq,
             output_encoding: None,
             out: None,
@@ -517,6 +555,26 @@ mod tests {
     #[test]
     fn cli_only_build_has_no_server_command() {
         assert!(Cli::try_parse_from(["nuclease", "server"]).is_err());
+    }
+
+    #[test]
+    fn pipeline_controls_require_split_inputs_and_positive_bounded_values() {
+        let split = ["nuclease", "--in1", "left.fq", "--in2", "right.fq"];
+        for (flag, valid, invalid) in [
+            ("--pipeline-threads", "1", "-1"),
+            ("--read-buffers", "8", "9"),
+            ("--read-buffer-mib", "64", "65"),
+            ("--read-buffer-records", "65535", "65536"),
+        ] {
+            let parse = |n| Cli::try_parse_from(split.into_iter().chain([flag, n]));
+            assert!(parse(valid).is_ok(), "{flag} {valid}");
+            assert!(parse("0").is_err(), "{flag} 0");
+            assert!(parse(invalid).is_err(), "{flag} {invalid}");
+            for input in [["--in", "reads.fq"], ["--ena", "SRR35939766"]] {
+                let args = ["nuclease", input[0], input[1], flag, valid];
+                assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+            }
+        }
     }
 
     #[test]
@@ -622,6 +680,7 @@ mod tests {
             in2: None,
             processing: ProcessingSettings::default(),
             sorting: super::SortArgs::default(),
+            split: super::SplitArgs::default(),
             output_format: OutputFormat::Fastq,
             output_encoding: Some(OutputEncoding::Plain),
             out: None,
@@ -658,6 +717,7 @@ mod tests {
             in2: Some(PathBuf::from("reads_2.fastq.gz")),
             processing: ProcessingSettings::default(),
             sorting: super::SortArgs::default(),
+            split: super::SplitArgs::default(),
             output_format: OutputFormat::Fastq,
             output_encoding: Some(OutputEncoding::Plain),
             out: None,

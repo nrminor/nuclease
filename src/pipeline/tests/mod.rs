@@ -66,6 +66,7 @@ fn test_cli() -> Cli {
         in2: None,
         processing: ProcessingSettings::default(),
         sorting: crate::cli::SortArgs::default(),
+        split: crate::cli::SplitArgs::default(),
         output_format: OutputFormat::Fastq,
         output_encoding: None,
         out: None,

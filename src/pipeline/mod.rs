@@ -15,7 +15,7 @@ use std::mem::DropGuard;
 
 use crate::{
     adapter::TrimAdaptersTransform,
-    cli::{Cli, Ingress, UiPolicy},
+    cli::{Cli, Ingress, SplitArgs, UiPolicy},
     config::{ProcessingContext, ProcessingSettings},
     control::RunControl,
     ena::{Accession, EnaClient, EnaInput},
@@ -247,6 +247,7 @@ struct RunConfig {
     processing: ProcessingSettings,
     selection: Option<MinimizerFilter>,
     sorting: Option<SortConfig>,
+    split: SplitArgs,
     progress_every: u64,
     summary: Option<PathBuf>,
     invalid_input_report: Option<PathBuf>,
@@ -303,6 +304,7 @@ impl TryFrom<&Cli> for RunConfig {
                     cli.summary.as_deref(),
                     cli.invalid_input_report.as_deref(),
                 ])?,
+            split: cli.split,
             sorting: sorting.then(|| SortConfig {
                 paired: false,
                 memory_budget: sort_memory_bytes,
@@ -685,7 +687,7 @@ impl PairedEndContext {
         let input = match readers {
             PairedReaders::Files { left, right } => {
                 let available = std::thread::available_parallelism().map_or(1, usize::from);
-                let limits = paired::Limits::automatic(available);
+                let limits = paired::Limits::resolve(config.split, available);
                 Input::Paired(paired::Input::files(left, right, &source, limits)?)
             }
             PairedReaders::Interleaved(reader) => {

@@ -7,6 +7,7 @@ mod split;
 use std::{fs::File, io::Read};
 
 use crate::{
+    cli::SplitArgs,
     error::{InternalError, PairedInputLayout, Result},
     observer::RunObserver,
     pipeline::{PairedSource, Run},
@@ -29,15 +30,18 @@ struct Buffers {
 }
 
 impl Limits {
-    pub(super) fn automatic(available: usize) -> Self {
+    pub(super) fn resolve(args: SplitArgs, available: usize) -> Self {
         // Count both scoped readers and the caller in the pipeline ceiling.
-        let threads = (available / 2).min(7);
+        let threads = args.pipeline_threads.map_or_else(
+            || (available / 2).min(7),
+            |limit| limit.get().min(available),
+        );
         Self {
             workers: threads.saturating_sub(3),
             buffers: Buffers {
-                depth: 2,
-                bytes: 2 * 1024 * 1024,
-                records: 4096,
+                depth: args.read_buffers.map_or(2, usize::from),
+                bytes: args.read_buffer_mib.map_or(2, usize::from) * 1024 * 1024,
+                records: args.read_buffer_records.map_or(4096, usize::from),
             },
         }
     }
