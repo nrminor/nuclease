@@ -2,7 +2,7 @@
 
 use std::{
     fs::{self, File},
-    io::{self, BufRead, BufReader, BufWriter, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -11,6 +11,50 @@ use tempfile::NamedTempFile;
 
 use super::{ErrorRecordingReader, SaveIndex, SelectionIndex, construction::construct_reference};
 use crate::error::{IoError, Result, UnavailableInputError, UsageError, constructors};
+
+fn open_reader(path: &Path, role: &'static str) -> Result<BufReader<ErrorRecordingReader<File>>> {
+    let file = File::open(path).map_err(|source| UnavailableInputError::SelectionIndex {
+        role,
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(BufReader::with_capacity(
+        1 << 20,
+        ErrorRecordingReader {
+            inner: file,
+            error_kind: None,
+        },
+    ))
+}
+
+pub(super) fn decode_index(
+    mut reader: BufReader<ErrorRecordingReader<impl Read>>,
+    path: &Path,
+    role: &'static str,
+) -> Result<deacon::Index> {
+    deacon::load_index(&mut reader).map_err(|source| {
+        constructors::index_load_error(
+            role,
+            path,
+            reader.get_ref().error_kind,
+            source.into_boxed_dyn_error(),
+        )
+    })
+}
+
+#[cfg(any(feature = "server", test))]
+pub(super) fn load_index(
+    path: &Path,
+    role: &'static str,
+    min_hits: usize,
+) -> Result<SelectionIndex> {
+    let reader = open_reader(path, role)?;
+    let index = decode_index(reader, path, role)?;
+    Ok(SelectionIndex {
+        index: Arc::new(index),
+        min_hits,
+    })
+}
 
 pub(super) struct Source<'a> {
     path: &'a Path,
@@ -28,18 +72,7 @@ impl<'a> Source<'a> {
         k: u8,
         w: u8,
     ) -> Result<Self> {
-        let file = File::open(path).map_err(|source| UnavailableInputError::SelectionIndex {
-            role,
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let mut reader = BufReader::with_capacity(
-            1 << 20,
-            ErrorRecordingReader {
-                inner: file,
-                error_kind: None,
-            },
-        );
+        let mut reader = open_reader(path, role)?;
         let prefix = reader
             .fill_buf()
             .map_err(|source| IoError::SelectionIndex {
@@ -104,18 +137,11 @@ impl<'a> Source<'a> {
         self.save.as_ref().map(|(path, _)| path.as_path())
     }
 
-    pub(super) fn prepare(mut self, k: u8, w: u8, min_hits: usize) -> Result<SelectionIndex> {
+    pub(super) fn prepare(self, k: u8, w: u8, min_hits: usize) -> Result<SelectionIndex> {
         let index = if self.reference {
             construct_reference(self.reader, self.role, self.path, k, w)?
         } else {
-            deacon::load_index(&mut self.reader).map_err(|source| {
-                constructors::index_load_error(
-                    self.role,
-                    self.path,
-                    self.reader.get_ref().error_kind,
-                    source.into_boxed_dyn_error(),
-                )
-            })?
+            decode_index(self.reader, self.path, self.role)?
         };
         if let Some((path, mut staged)) = self.save {
             {

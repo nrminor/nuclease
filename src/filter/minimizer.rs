@@ -1,8 +1,7 @@
 //! Deacon-backed selection with reusable immutable indexes and per-plan workers.
 
 use std::{
-    fs::File,
-    io::{self, BufReader, Read},
+    io::{self, Read},
     path::Path,
     sync::Arc,
 };
@@ -11,7 +10,7 @@ use deacon::{DEFAULT_KMER_LENGTH, DEFAULT_WINDOW_SIZE, FilterKernel, FilterParam
 use serde::Deserialize;
 
 use crate::{
-    error::{InternalError, Result, UnavailableInputError, UsageError, constructors},
+    error::{InternalError, Result, UsageError},
     plan::{
         ExecutionStep, FilterStep, PairRelation, PrepareExecutionStep, ReadFilter, RejectionReason,
     },
@@ -68,7 +67,7 @@ impl MinimizerFilter {
     /// Load a prebuilt index once for reuse across uploaded runs.
     #[cfg(feature = "server")]
     pub(crate) fn load_shared(path: &Path) -> Result<Arc<Index>> {
-        Ok(load_index(path, "configured", DEFAULT_MIN_HITS)?.index)
+        Ok(source::load_index(path, "configured", DEFAULT_MIN_HITS)?.index)
     }
 
     /// Prepare per-run selection from shared immutable indexes and optional overrides.
@@ -145,6 +144,7 @@ impl MinimizerFilter {
     ///
     /// Returns `None` when both paths are absent. Thresholds for supplied indexes must be positive.
     /// Prefer [`Self::builder`] when assembling configuration from individual settings.
+    #[cfg(test)]
     pub(crate) fn load(
         enrich_path: Option<&Path>,
         enrich_min_hits: usize,
@@ -163,10 +163,10 @@ impl MinimizerFilter {
 
         source::reject_same_sources(enrich_path, deplete_path)?;
         let enrich = enrich_path
-            .map(|path| load_index(path, "enrichment", enrich_min_hits))
+            .map(|path| source::load_index(path, "enrichment", enrich_min_hits))
             .transpose()?;
         let deplete = deplete_path
-            .map(|path| load_index(path, "depletion", deplete_min_hits))
+            .map(|path| source::load_index(path, "depletion", deplete_min_hits))
             .transpose()?;
         if enrich.is_none() && deplete.is_none() {
             return Ok(None);
@@ -286,29 +286,20 @@ impl<'a> MinimizerFilterBuilder<'a> {
             .transpose()?;
         let constructs = enrich.as_ref().is_some_and(source::Source::is_reference)
             || deplete.as_ref().is_some_and(source::Source::is_reference);
-        if !constructs {
-            drop((enrich, deplete));
-            if self.k.is_some() || self.w.is_some() {
-                tracing::warn!(
-                    "index construction settings are unused: no reference source supplied"
-                );
-            }
-
-            return MinimizerFilter::load(
-                self.enrich_index,
-                self.enrich_min_hits.unwrap_or(DEFAULT_MIN_HITS),
-                self.deplete_index,
-                self.deplete_min_hits.unwrap_or(DEFAULT_MIN_HITS),
-                self.policy.unwrap_or_default(),
-            );
+        if constructs {
+            // Validate shared settings before either construction or publication.
+            deacon::Minimizers::new(k, w).map_err(|source| UsageError::IndexParameters {
+                k,
+                w,
+                source: source.into_boxed_dyn_error(),
+            })?;
+        } else if self.k.is_some() || self.w.is_some() {
+            tracing::warn!("index construction settings are unused: no reference source supplied");
+        }
+        if enrich.is_none() && deplete.is_none() {
+            return Ok(None);
         }
 
-        // Validate shared settings before either construction or publication.
-        deacon::Minimizers::new(k, w).map_err(|source| UsageError::IndexParameters {
-            k,
-            w,
-            source: source.into_boxed_dyn_error(),
-        })?;
         let saved_paths = [
             enrich
                 .as_ref()
@@ -338,33 +329,6 @@ impl<'a> MinimizerFilterBuilder<'a> {
     }
 }
 
-fn load_index(path: &Path, role: &'static str, min_hits: usize) -> Result<SelectionIndex> {
-    let file = File::open(path).map_err(|source| UnavailableInputError::SelectionIndex {
-        role,
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut reader = BufReader::with_capacity(
-        1 << 20,
-        ErrorRecordingReader {
-            inner: file,
-            error_kind: None,
-        },
-    );
-    let index = deacon::load_index(&mut reader).map_err(|source| {
-        constructors::index_load_error(
-            role,
-            path,
-            reader.get_ref().error_kind,
-            source.into_boxed_dyn_error(),
-        )
-    })?;
-    Ok(SelectionIndex {
-        index: Arc::new(index),
-        min_hits,
-    })
-}
-
 /// Wraps a reader so index loading can distinguish read failures from malformed data.
 ///
 /// With the pinned Deacon version, Bincode keeps some underlying I/O errors out
@@ -373,7 +337,7 @@ fn load_index(path: &Path, role: &'static str, min_hits: usize) -> Result<Select
 /// concrete error type would require a direct dependency just for this check.
 ///
 /// Instead, this wrapper records the error kind at read time and leaves the read
-/// result unchanged. [`constructors::index_load_error`] uses that record to
+/// result unchanged. [`crate::error::constructors::index_load_error`] uses that record to
 /// classify a failed load while retaining Deacon's original error context.
 ///
 /// A successful read clears the record. Otherwise, an interrupted read that the
@@ -481,9 +445,9 @@ impl ReadFilter for MinimizerWorker {
 
 #[cfg(test)]
 mod tests {
-    use super::{ErrorRecordingReader, MinimizerFilter, SelectionPolicy};
+    use super::{ErrorRecordingReader, MinimizerFilter, SelectionPolicy, source};
     use crate::{
-        error::{Result, RunError, UsageError, constructors},
+        error::{Result, RunError, UsageError},
         observer::RunObserver,
         plan::{ActiveUnit, BuildPlan, Execute, ExecutionOutcome, OrphanPolicy, Plan},
         record::{RecordPair, RecordView},
@@ -514,18 +478,11 @@ mod tests {
     }
 
     fn decode_index(reader: impl Read) -> Result<Index> {
-        let mut reader = BufReader::new(ErrorRecordingReader {
+        let reader = BufReader::new(ErrorRecordingReader {
             inner: reader,
             error_kind: None,
         });
-        deacon::load_index(&mut reader).map_err(|source| {
-            constructors::index_load_error(
-                "enrichment",
-                Path::new("enrich.idx"),
-                reader.get_ref().error_kind,
-                source.into_boxed_dyn_error(),
-            )
-        })
+        source::decode_index(reader, Path::new("enrich.idx"), "enrichment")
     }
 
     fn index_bytes() -> Vec<u8> {
