@@ -81,9 +81,9 @@ fn build_groups_adjacent_per_unit_steps_around_read_set_transforms() {
         .build()
         .expect("all stages should prepare");
 
-    assert_eq!(plan.steps.len(), 2);
+    assert_eq!(plan.worker.steps.len(), 2);
     let downstream = &plan.boundary.as_ref().expect("boundary").downstream;
-    assert_eq!(downstream.steps.len(), 1);
+    assert_eq!(downstream.worker.steps.len(), 1);
     assert!(downstream.boundary.is_none());
 }
 
@@ -95,7 +95,7 @@ fn ordinary_steps_share_one_execution() {
         .build()
         .expect("streaming operations should prepare");
 
-    assert_eq!(plan.steps.len(), 2);
+    assert_eq!(plan.worker.steps.len(), 2);
     assert!(plan.boundary.is_none());
 }
 

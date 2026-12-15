@@ -336,7 +336,7 @@ fn orphan_rejection_survives_forward_and_buffer_boundaries() {
 #[test]
 fn boundary_shapes_and_successful_stop() {
     let empty = Plan::new().build().expect("empty");
-    assert!(empty.steps.is_empty() && empty.boundary.is_none());
+    assert!(empty.worker.steps.is_empty() && empty.boundary.is_none());
     let plan = Plan::new()
         .read_set_transform(ForwardSet)
         .read_set_transform(ForwardSet)
@@ -344,13 +344,13 @@ fn boundary_shapes_and_successful_stop() {
         .read_set_transform(ForwardSet)
         .build()
         .expect("prepare");
-    assert!(plan.steps.is_empty());
+    assert!(plan.worker.steps.is_empty());
     let first = &plan.boundary.as_ref().expect("leading").downstream;
-    assert!(first.steps.is_empty());
+    assert!(first.worker.steps.is_empty());
     let second = &first.boundary.as_ref().expect("consecutive").downstream;
-    assert_eq!(second.steps.len(), 1);
+    assert_eq!(second.worker.steps.len(), 1);
     let last = &second.boundary.as_ref().expect("trailing").downstream;
-    assert!(last.steps.is_empty() && last.boundary.is_none());
+    assert!(last.worker.steps.is_empty() && last.boundary.is_none());
     let mut plan = plan;
     let mut observer = RunObserver::new("test".to_owned());
     plan.bind(&mut observer)

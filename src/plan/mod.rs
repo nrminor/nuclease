@@ -1,12 +1,14 @@
 //! Logical authoring and execution substrate for streaming preprocessing plans.
 
 mod step;
-
-pub(crate) use self::step::{FilterStep, PairTransformStep, TransformStep};
+mod worker;
 
 use std::sync::Arc;
 
 use bumpalo::Bump;
+
+pub(crate) use self::step::{FilterStep, PairTransformStep, TransformStep};
+use self::worker::Worker;
 
 use crate::{
     control::RunControl,
@@ -29,10 +31,8 @@ pub(crate) enum OrphanPolicy {
     EmitOrphan,
 }
 
-/// Scratch arena reused across execution of one single record or one pair.
-///
-/// The same arena is reset after an execution unit has been fully processed and emitted or
-/// rejected.
+/// Scratch for one serial unit or a contiguous group of independent units.
+/// Reset only after every borrowed outcome has been consumed or discarded.
 pub(crate) struct TransformArena {
     bump: Bump,
 }
@@ -43,7 +43,7 @@ impl TransformArena {
         Self { bump: Bump::new() }
     }
 
-    /// Reset the arena after an execution unit has been fully processed.
+    /// Reuse the storage once no borrowed views remain.
     pub fn reset(&mut self) {
         self.bump.reset();
     }
@@ -239,7 +239,7 @@ pub(crate) enum StepOutcome<'a> {
     Stop(ExecutionOutcome<'a>),
 }
 
-/// Mutable execution context shared by runtime steps for one execution unit.
+/// Execution state for one input. Only the coordinator can publish observations.
 pub(crate) struct StepContext<'a, 'observer> {
     arena: &'a TransformArena,
     observer: &'observer mut RunObserver,
@@ -248,19 +248,22 @@ pub(crate) struct StepContext<'a, 'observer> {
 }
 
 impl StepContext<'_, '_> {
-    fn record_rejection(&mut self, code: &'static str) {
-        self.record_rejection_for(code, 1);
+    fn record(&mut self, observation: Observation) -> Result<()> {
+        observation.apply(self.observer)
     }
 
-    fn record_rejection_for(&mut self, code: &'static str, records: usize) {
-        for _ in 0..records {
-            self.observer.record_rejected(code);
-        }
+    fn record_rejection(&mut self, code: &'static str) -> Result<()> {
+        self.record_rejection_for(code, 1)
+    }
+
+    fn record_rejection_for(&mut self, code: &'static str, records: usize) -> Result<()> {
+        self.record(Observation::Rejected(code, records))?;
         self.rejection_count += 1;
+        Ok(())
     }
 
-    fn record_transform(&mut self, code: &'static str) {
-        self.observer.record_transform(code);
+    fn record_transform(&mut self, code: &'static str) -> Result<()> {
+        self.record(Observation::Transformed(code))
     }
 
     fn outcome<'a>(&self, emitted: EmittedUnit<'a>) -> ExecutionOutcome<'a> {
@@ -410,16 +413,14 @@ impl BuildPlan for Plan {
 
             match definition {
                 LogicalPlanItem::PerUnit(definition) => {
-                    tail.steps.push(PreparedStep {
-                        id,
-                        worker: definition.prepare()?,
-                    });
+                    let step = PreparedStep::new(id, definition.as_ref())?;
+                    tail.worker.steps.push(step);
                 }
                 LogicalPlanItem::ReadSet(definition) => {
                     let boundary = tail.boundary.insert(Box::new(ReadSetStage {
                         id,
                         worker: definition.prepare()?,
-                        downstream: ExecutablePlan::new(tail.policy),
+                        downstream: ExecutablePlan::new(self.policy),
                     }));
 
                     tail = &mut boundary.downstream;
@@ -521,18 +522,25 @@ pub(crate) trait Execute {
 
 /// The built-in executable plan, owning ordinary steps, scratch, and set boundaries.
 pub(crate) struct ExecutablePlan {
-    steps: Vec<PreparedStep>,
+    worker: Worker,
     arena: TransformArena,
-    policy: OrphanPolicy,
     failed: bool,
-    control: RunControl,
     boundary: Option<Box<ReadSetStage>>,
     observer_id: Option<Arc<()>>,
 }
 
 struct PreparedStep {
     id: StageId,
-    worker: Box<dyn ExecutionStep>,
+    operation: Box<dyn ExecutionStep>,
+}
+
+impl PreparedStep {
+    fn new(id: StageId, definition: &dyn PrepareExecutionStep) -> Result<Self> {
+        Ok(Self {
+            id,
+            operation: definition.prepare()?,
+        })
+    }
 }
 
 struct ReadSetStage {
@@ -544,11 +552,13 @@ struct ReadSetStage {
 impl ExecutablePlan {
     fn new(policy: OrphanPolicy) -> Self {
         Self {
-            steps: Vec::new(),
+            worker: Worker {
+                steps: Vec::new(),
+                policy,
+                control: RunControl::default(),
+            },
             arena: TransformArena::new(),
-            policy,
             failed: false,
-            control: RunControl::default(),
             boundary: None,
             observer_id: None,
         }
@@ -559,7 +569,7 @@ impl ExecutablePlan {
         let mut tail = &mut self;
 
         loop {
-            tail.control = control.clone();
+            tail.worker.control = control.clone();
 
             let Some(stage) = &mut tail.boundary else {
                 break;
@@ -611,9 +621,10 @@ impl Execute for ExecutablePlan {
 
         loop {
             stages.extend(
-                tail.steps
+                tail.worker
+                    .steps
                     .iter()
-                    .map(|step| StageSummary::new(step.id, step.worker.code())),
+                    .map(|step| StageSummary::new(step.id, step.operation.code())),
             );
 
             let Some(boundary) = &tail.boundary else {
@@ -649,7 +660,7 @@ impl Execute for ExecutablePlan {
         loop {
             self.ensure_healthy()?;
             self.failed = true;
-            self.control.check()?;
+            self.worker.control.check()?;
 
             let Some(boundary) = self.boundary.take() else {
                 observer.mark_drained()?;
@@ -666,8 +677,8 @@ impl Execute for ExecutablePlan {
                 observer,
                 output,
             };
-            worker.finish(&mut sink, &self.control)?;
-            self.control.check()?;
+            worker.finish(&mut sink, &self.worker.control)?;
+            self.worker.control.check()?;
 
             let stage = observer.stage(id)?;
             counts.push(ReadSetStats {
@@ -681,6 +692,78 @@ impl Execute for ExecutablePlan {
     }
 }
 
+/// One ordered change to the run. Entry and emission are separately fallible:
+/// e.g. a transform can fail after changing its first mate but before emission.
+#[derive(Clone, Copy)]
+enum Observation {
+    Entered(StageId, RecordCounts),
+    Emitted(StageId, RecordCounts),
+    Rejected(&'static str, usize),
+    Transformed(&'static str),
+    Suppressed,
+}
+
+impl Observation {
+    fn apply(self, observer: &mut RunObserver) -> Result<()> {
+        match self {
+            Self::Entered(id, counts) => observer.stage_entered(id, counts)?,
+            Self::Emitted(id, counts) => observer.stage_emitted(id, counts)?,
+            Self::Rejected(code, records) => {
+                for _ in 0..records {
+                    observer.record_rejected(code);
+                }
+            }
+            Self::Transformed(code) => observer.record_transform(code),
+            Self::Suppressed => observer.reads_suppressed += 1,
+        }
+        Ok(())
+    }
+}
+
+enum Decision<'a> {
+    Stop(ExecutionOutcome<'a>),
+    Forward(ActiveUnit<'a>, usize),
+}
+
+/// Only ordered execution has access to the observer and output.
+struct Destination<'a> {
+    boundary: Option<&'a mut ReadSetStage>,
+    observer: &'a mut RunObserver,
+    output: &'a mut dyn UnitOutput,
+    control: &'a RunControl,
+}
+
+impl Destination<'_> {
+    fn deliver(&mut self, decision: Decision<'_>) -> Result<()> {
+        self.control.check()?;
+        let outcome = match (decision, self.boundary.as_deref_mut()) {
+            (Decision::Stop(outcome), _) => outcome,
+            (Decision::Forward(unit, _), Some(stage)) => {
+                self.observer.stage_entered(stage.id, unit.counts()?)?;
+                let mut sink = ReadSetOutput {
+                    stage: stage.id,
+                    downstream: &mut stage.downstream,
+                    observer: self.observer,
+                    output: self.output,
+                };
+                stage.worker.ingest(unit, &mut sink)?;
+                return self.control.check();
+            }
+            (Decision::Forward(unit, rejection_count), None) => {
+                let emitted = match unit {
+                    ActiveUnit::Single(record) => EmittedUnit::Single(record),
+                    ActiveUnit::Pair(pair) => EmittedUnit::Pair(pair),
+                };
+                ExecutionOutcome {
+                    emitted,
+                    rejection_count,
+                }
+            }
+        };
+        self.output.write_outcome(&outcome, self.observer)
+    }
+}
+
 impl ExecutablePlan {
     fn execute_bound(
         &mut self,
@@ -689,57 +772,17 @@ impl ExecutablePlan {
         output: &mut dyn UnitOutput,
     ) -> Result<()> {
         self.ensure_healthy()?;
-        self.failed = true; // Every early error or unwind leaves execution poisoned.
-        self.control.check()?;
-
+        self.failed = true;
+        self.worker.control.check()?;
         self.arena.reset();
-        let mut context = StepContext {
-            arena: &self.arena,
+        let decision = self.worker.evaluate(unit, &self.arena, observer)?;
+        let mut destination = Destination {
+            boundary: self.boundary.as_deref_mut(),
             observer,
-            orphan_policy: self.policy,
-            rejection_count: 0,
+            output,
+            control: &self.worker.control,
         };
-        let mut unit = unit;
-        for step in &mut self.steps {
-            self.control.check()?;
-
-            context.observer.stage_entered(step.id, unit.counts()?)?;
-            match step.worker.apply(unit, &mut context)? {
-                StepOutcome::Continue(next) => {
-                    context.observer.stage_emitted(step.id, next.counts()?)?;
-                    unit = next;
-                }
-                StepOutcome::Stop(outcome) => {
-                    context
-                        .observer
-                        .stage_emitted(step.id, outcome.emitted_unit().counts()?)?;
-                    self.control.check()?;
-                    output.write_outcome(&outcome, context.observer)?;
-                    self.failed = false;
-                    return Ok(());
-                }
-            }
-        }
-
-        self.control.check()?;
-
-        if let Some(stage) = &mut self.boundary {
-            context.observer.stage_entered(stage.id, unit.counts()?)?;
-            let mut sink = ReadSetOutput {
-                stage: stage.id,
-                downstream: &mut stage.downstream,
-                observer: context.observer,
-                output,
-            };
-            stage.worker.ingest(unit, &mut sink)?;
-            self.control.check()?;
-        } else {
-            let emitted = match unit {
-                ActiveUnit::Single(record) => EmittedUnit::Single(record),
-                ActiveUnit::Pair(pair) => EmittedUnit::Pair(pair),
-            };
-            output.write_outcome(&context.outcome(emitted), context.observer)?;
-        }
+        destination.deliver(decision)?;
         self.failed = false;
         Ok(())
     }

@@ -1,7 +1,7 @@
 //! Adapt authored operations to one internal execution contract.
 
 use super::{
-    ActiveUnit, EmittedUnit, ExecutionStep, OrphanPolicy, PairRelation, PairTransform,
+    ActiveUnit, EmittedUnit, ExecutionStep, Observation, OrphanPolicy, PairRelation, PairTransform,
     PairTransformResult, ReadFilter, ReadTransform, RecordPair, RejectionReason, StepContext,
     StepOutcome,
 };
@@ -27,11 +27,11 @@ where
             ActiveUnit::Single(record) => match self.0.evaluate(&record) {
                 Ok(()) => StepOutcome::Continue(ActiveUnit::Single(record)),
                 Err(reason) => {
-                    context.record_rejection(reason.code());
+                    context.record_rejection(reason.code())?;
                     StepOutcome::Stop(context.outcome(EmittedUnit::None))
                 }
             },
-            ActiveUnit::Pair(pair) => apply_filter_to_pair(&mut self.0, pair, context),
+            ActiveUnit::Pair(pair) => apply_filter_to_pair(&mut self.0, pair, context)?,
         })
     }
 }
@@ -40,49 +40,51 @@ fn apply_filter_to_pair<'a, F>(
     filter: &mut F,
     pair: RecordPair<'a>,
     context: &mut StepContext<'a, '_>,
-) -> StepOutcome<'a>
+) -> Result<StepOutcome<'a>>
 where
     F: ReadFilter,
 {
     let (left, right) = match filter.evaluate_pair(&pair) {
-        PairRelation::WholePair(Ok(())) => return StepOutcome::Continue(ActiveUnit::Pair(pair)),
+        PairRelation::WholePair(Ok(())) => {
+            return Ok(StepOutcome::Continue(ActiveUnit::Pair(pair)));
+        }
         PairRelation::WholePair(Err(reason)) => {
-            context.record_rejection_for(reason.code(), 2);
-            return StepOutcome::Stop(context.outcome(EmittedUnit::None));
+            context.record_rejection_for(reason.code(), 2)?;
+            return Ok(StepOutcome::Stop(context.outcome(EmittedUnit::None)));
         }
         PairRelation::PerMate { left, right } => {
             (left.map_err(|r| r.code()), right.map_err(|r| r.code()))
         }
     };
 
-    match (left, right) {
+    Ok(match (left, right) {
         (Ok(()), Ok(())) => StepOutcome::Continue(ActiveUnit::Pair(pair)),
         (Err(left_reason), Ok(())) => {
-            context.record_rejection(left_reason);
+            context.record_rejection(left_reason)?;
             match context.orphan_policy {
                 OrphanPolicy::DropPair => {
-                    context.observer.reads_suppressed += 1;
+                    context.record(Observation::Suppressed)?;
                     StepOutcome::Stop(context.outcome(EmittedUnit::None))
                 }
                 OrphanPolicy::EmitOrphan => StepOutcome::Continue(ActiveUnit::Single(pair.right())),
             }
         }
         (Ok(()), Err(right_reason)) => {
-            context.record_rejection(right_reason);
+            context.record_rejection(right_reason)?;
             match context.orphan_policy {
                 OrphanPolicy::DropPair => {
-                    context.observer.reads_suppressed += 1;
+                    context.record(Observation::Suppressed)?;
                     StepOutcome::Stop(context.outcome(EmittedUnit::None))
                 }
                 OrphanPolicy::EmitOrphan => StepOutcome::Continue(ActiveUnit::Single(pair.left())),
             }
         }
         (Err(left_reason), Err(right_reason)) => {
-            context.record_rejection(left_reason);
-            context.record_rejection(right_reason);
+            context.record_rejection(left_reason)?;
+            context.record_rejection(right_reason)?;
             StepOutcome::Stop(context.outcome(EmittedUnit::None))
         }
-    }
+    })
 }
 
 /// Internal wrapper that turns a transform operation into a runtime step.
@@ -105,7 +107,7 @@ where
         let mut map_one = |record| {
             let result = self.0.apply(record, context.arena)?;
             if result.applied {
-                context.record_transform(code);
+                context.record_transform(code)?;
             }
             Ok(result.record)
         };
@@ -142,18 +144,18 @@ where
         Ok(match result {
             PairTransformResult::Pair { pair, applied } => {
                 if applied {
-                    context.record_transform(self.0.code());
+                    context.record_transform(self.0.code())?;
                 }
                 StepOutcome::Continue(ActiveUnit::Pair(pair))
             }
             PairTransformResult::Single { record, applied } => {
                 if applied {
-                    context.record_transform(self.0.code());
+                    context.record_transform(self.0.code())?;
                 }
                 StepOutcome::Continue(ActiveUnit::Single(record))
             }
             PairTransformResult::Drop { reason } => {
-                context.record_rejection_for(reason, cardinality);
+                context.record_rejection_for(reason, cardinality)?;
                 StepOutcome::Stop(context.outcome(EmittedUnit::None))
             }
         })
