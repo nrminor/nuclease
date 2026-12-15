@@ -1119,7 +1119,8 @@ fn finalizable_stdout_writer(encoding: OutputEncoding) -> Box<dyn FinishableWrit
 
 /// Construct a file-backed writer with the requested output encoding.
 fn finalizable_file_writer(file: File, encoding: OutputEncoding) -> Box<dyn FinishableWrite> {
-    let writer = BufWriter::new(file);
+    const FILE_BUFFER_BYTES: usize = 256 * 1024;
+    let writer = BufWriter::with_capacity(FILE_BUFFER_BYTES, file);
 
     match encoding {
         OutputEncoding::Plain => Box::new(writer),
