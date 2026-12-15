@@ -302,3 +302,37 @@ fn counter_overflow_poisoning_preserves_boundary_order() {
         assert!(plan.finish(&mut observer, &mut output).is_err());
     }
 }
+
+#[test]
+fn deferred_overflow_commits_only_the_preceding_pair() -> crate::error::Result<()> {
+    let mut plan = Plan::new().min_length(1).build()?;
+    let mut observer = RunObserver::new("split".into());
+    plan.bind(&mut observer)?;
+    observer.set_stage_counts_for_test(
+        StageId::new(0),
+        RecordCounts::for_test(0, 0, u64::MAX - 8),
+        RecordCounts::default(),
+    )?;
+    let mut calls = 0;
+    let mut sink = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+        calls += 1;
+        Ok(())
+    };
+    let pairs = [pair(b"ACGT", b"TGCA"); 3];
+    let error = plan
+        .parallel(2)?
+        .expect("independent filter")
+        .execute(&pairs, &mut observer, &mut sink, |_| {})
+        .expect_err("the second pair overflows entered bases");
+    assert!(
+        matches!(error, RunError::Internal(InternalError::PlanInvariant { detail })
+        if detail.contains("entered-count overflow"))
+    );
+    let stage = observer.stage(StageId::new(0))?;
+    assert_eq!(stage.entered(), RecordCounts::for_test(1, 2, u64::MAX));
+    assert_eq!(stage.emitted(), RecordCounts::for_test(1, 2, 8));
+    assert_eq!(observer.pairs_seen, 2);
+    assert!(plan.finish(&mut observer, &mut sink).is_err());
+    assert_eq!(calls, 1);
+    Ok(())
+}

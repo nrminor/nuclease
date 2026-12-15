@@ -3,6 +3,10 @@ use super::*;
 struct PanicStep;
 
 impl PrepareExecutionStep for PanicStep {
+    fn independent(&self) -> bool {
+        true
+    }
+
     fn prepare(&self) -> crate::error::Result<Box<dyn plan::ExecutionStep>> {
         Ok(Box::new(Self))
     }
@@ -59,6 +63,55 @@ fn worker_panic_keeps_entry_in_observer_after_plan_drop() -> crate::error::Resul
     assert!(!summary.drained());
     assert_eq!(summary.stages()[0].entered().bases(), 4);
     assert_eq!(summary.stages()[0].emitted().units(), 0);
+    Ok(())
+}
+
+#[test]
+fn speculative_panic_only_reaches_the_caller_at_its_input_position() -> crate::error::Result<()> {
+    let pairs = [pair(b"ACGT", b"ACGT"), pair(b"ACGTAC", b"ACGTAC")];
+    let recipe = Plan::new().min_length(5).step(PanicStep);
+    for fail_sink in [true, false] {
+        let mut plan = recipe.build()?;
+        let mut observer = RunObserver::new("split".into());
+        plan.bind(&mut observer)?;
+        let mut calls = 0;
+        let mut sink = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+            calls += 1;
+            if fail_sink {
+                return Err(InternalError::PlanInvariant {
+                    detail: "sink failed".into(),
+                }
+                .into());
+            }
+            Ok(())
+        };
+        let mut parallel = plan.parallel(2)?.expect("independent steps");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            parallel.execute(&pairs, &mut observer, &mut sink, |_| {})
+        }));
+        drop(parallel);
+
+        let summary = observer.plan().expect("bound plan");
+        if fail_sink {
+            assert!(matches!(result, Ok(Err(RunError::Internal(
+                InternalError::PlanInvariant { detail }
+            ))) if detail == "sink failed"));
+            assert_eq!(observer.pairs_seen, 1);
+            assert_eq!(summary.stages()[1].entered().units(), 0);
+        } else {
+            let payload = result.expect_err("second pair must unwind");
+            assert_eq!(
+                payload.downcast_ref::<&str>(),
+                Some(&"injected worker panic")
+            );
+            assert_eq!(observer.pairs_seen, 2);
+            assert_eq!(summary.stages()[1].entered().units(), 1);
+        }
+        assert_eq!(summary.stages()[1].emitted().units(), 0);
+        assert!(!summary.drained());
+        assert!(plan.finish(&mut observer, &mut sink).is_err());
+        assert_eq!(calls, 1);
+    }
     Ok(())
 }
 

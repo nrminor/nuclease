@@ -135,6 +135,10 @@ impl ReadTransform for QualityBin {
 }
 
 impl PrepareExecutionStep for QualityBin {
+    fn independent(&self) -> bool {
+        true
+    }
+
     fn prepare(&self) -> crate::error::Result<Box<dyn crate::plan::ExecutionStep>> {
         Ok(Box::new(TransformStep(Self {
             boundaries: self.boundaries,
@@ -216,6 +220,10 @@ impl ReadTransform for QualityTrim {
 }
 
 impl PrepareExecutionStep for QualityTrim {
+    fn independent(&self) -> bool {
+        true
+    }
+
     fn prepare(&self) -> crate::error::Result<Box<dyn crate::plan::ExecutionStep>> {
         Ok(Box::new(TransformStep(Self::new(self.cutoff))))
     }

@@ -112,6 +112,10 @@ impl PairTransform for MergePairsWorker {
 }
 
 impl PrepareExecutionStep for MergePairs {
+    fn independent(&self) -> bool {
+        true
+    }
+
     fn prepare(&self) -> Result<Box<dyn crate::plan::ExecutionStep>> {
         Ok(Box::new(PairTransformStep(MergePairsWorker::new(
             self.config,

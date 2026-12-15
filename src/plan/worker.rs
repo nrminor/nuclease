@@ -13,16 +13,33 @@ pub(super) struct Worker {
     pub(super) control: RunControl,
 }
 
+pub(super) enum Reporting<'a> {
+    Immediate(&'a mut RunObserver),
+    Deferred(&'a mut Vec<Observation>),
+}
+
+impl Reporting<'_> {
+    pub(super) fn record(&mut self, observation: Observation) -> Result<()> {
+        match self {
+            Self::Immediate(observer) => observation.apply(observer),
+            Self::Deferred(journal) => {
+                journal.push(observation);
+                Ok(())
+            }
+        }
+    }
+}
+
 impl Worker {
     pub(super) fn evaluate<'a>(
         &mut self,
         mut unit: ActiveUnit<'a>,
         arena: &'a TransformArena,
-        observer: &mut RunObserver,
+        reporting: Reporting<'_>,
     ) -> Result<Decision<'a>> {
         let mut context = StepContext {
             arena,
-            observer,
+            reporting,
             orphan_policy: self.policy,
             rejection_count: 0,
         };

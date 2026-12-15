@@ -256,6 +256,10 @@ impl ReadTransform for AdapterTrim {
 }
 
 impl PrepareExecutionStep for AdapterTrim {
+    fn independent(&self) -> bool {
+        true
+    }
+
     fn prepare(&self) -> crate::error::Result<Box<dyn crate::plan::ExecutionStep>> {
         Ok(Box::new(TransformStep(Self::new(self.catalog))))
     }

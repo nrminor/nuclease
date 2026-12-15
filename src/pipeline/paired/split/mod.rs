@@ -24,7 +24,7 @@ use crate::{
         },
     },
     plan::{ActiveUnit, UnitOutput},
-    record::{InputSource, MateSide, RecordView},
+    record::{InputSource, MateSide, RecordPair, RecordView},
 };
 
 type Slot<'a> = Option<std::result::Result<SequenceRecord<'a>, ParseError>>;
@@ -141,27 +141,44 @@ impl<'a> Reader<'a> {
         observer: &mut RunObserver,
         output: &mut dyn UnitOutput,
     ) -> Result<bool> {
+        let Some(mut parallel) = run.plan.parallel(limits.workers)? else {
+            return Ok(false);
+        };
         let admission = self.admission;
         let source = admission.source.input_source();
+        let control = run.control;
+        let progress = &mut run.progress;
+        let mut report = |observer: &RunObserver| {
+            if let Some(progress) = progress.as_deref_mut() {
+                progress.maybe_report(observer);
+            }
+        };
         parsed::read(
             limits.buffers,
             self.left.as_mut(),
             self.right.as_mut(),
-            |left, right| {
-                run.control.check()?;
-                let (Part::Records(r1), Part::Records(r2)) = (&left, &right) else {
-                    return admission.finish_slot(left, right, observer);
+            |l, r| {
+                control.check()?;
+                let (Part::Records(r1), Part::Records(r2)) = (&l, &r) else {
+                    return admission.finish_slot(l, r, observer);
                 };
+
+                let mut pairs = Vec::with_capacity(r1.len());
                 for (x, y) in r1.iter().zip(*r2) {
-                    run.control.check()?;
                     let left = record(x, source);
                     let right = record(y, source);
-                    observer.record_pair(left.sequence().len(), right.sequence().len());
-                    if let Some(pair) = admission.admit_pair(left, right, observer)? {
-                        run.execute(ActiveUnit::Pair(pair), observer, output)?;
+                    match RecordPair::try_new(left.into(), right.into()) {
+                        Ok(pair) => pairs.push(pair),
+                        Err(error) => {
+                            parallel.execute(&pairs, observer, output, &mut report)?;
+                            pairs.clear();
+                            control.check()?;
+                            observer.record_pair(left.sequence().len(), right.sequence().len());
+                            admission.invalid_pair(error, observer)?;
+                        }
                     }
                 }
-                Ok(())
+                parallel.execute(&pairs, observer, output, &mut report)
             },
         )
     }

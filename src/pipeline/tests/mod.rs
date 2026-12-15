@@ -24,10 +24,7 @@ use needletail::{
 use tempfile::tempdir;
 
 #[cfg(feature = "server")]
-use crate::{
-    output::{OutputSettings, OutputStream},
-    pipeline::Run,
-};
+use crate::output::{OutputSettings, OutputStream};
 
 use crate::{
     cli::Cli,
@@ -42,7 +39,7 @@ use crate::{
     observer::{InvalidInputEvent, InvalidInputReport, RunObserver},
     output::{OutputArgs, OutputEncoding, OutputFormat},
     pipeline::{
-        Input, InputOrigin, PairedEndContext, PairedSource, RunConfig, SingleEndContext,
+        Input, InputOrigin, PairedEndContext, PairedSource, Run, RunConfig, SingleEndContext,
         SingleSource, build_plan, paired, record_sort_completion,
         single::{self, single_parser_failure},
     },

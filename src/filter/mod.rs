@@ -49,6 +49,10 @@ impl ReadFilter for MaxNs {
 }
 
 impl PrepareExecutionStep for MaxNs {
+    fn independent(&self) -> bool {
+        true
+    }
+
     fn prepare(&self) -> crate::error::Result<Box<dyn crate::plan::ExecutionStep>> {
         Ok(Box::new(FilterStep(Self::new(self.max_ns))))
     }
@@ -102,6 +106,10 @@ impl ReadFilter for MinLength {
 }
 
 impl PrepareExecutionStep for MinLength {
+    fn independent(&self) -> bool {
+        true
+    }
+
     fn prepare(&self) -> crate::error::Result<Box<dyn crate::plan::ExecutionStep>> {
         Ok(Box::new(FilterStep(Self::new(self.min_length))))
     }
@@ -167,6 +175,10 @@ impl ReadFilter for MinMeanQuality {
 }
 
 impl PrepareExecutionStep for MinMeanQuality {
+    fn independent(&self) -> bool {
+        true
+    }
+
     fn prepare(&self) -> crate::error::Result<Box<dyn crate::plan::ExecutionStep>> {
         Ok(Box::new(FilterStep(Self::new(self.min_mean_q))))
     }
@@ -221,6 +233,10 @@ impl ReadFilter for MinEntropy {
 }
 
 impl PrepareExecutionStep for MinEntropy {
+    fn independent(&self) -> bool {
+        true
+    }
+
     fn prepare(&self) -> crate::error::Result<Box<dyn crate::plan::ExecutionStep>> {
         Ok(Box::new(FilterStep(Self::new(self.min_entropy))))
     }

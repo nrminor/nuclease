@@ -232,3 +232,38 @@ fn preparation_follows_source_order_and_cleans_up_on_failure() {
     assert_eq!(*order.lock().expect("lock"), [0, 1, 2]);
     assert_eq!(drops.load(Ordering::SeqCst), 3);
 }
+
+#[test]
+fn a_stateful_step_prevents_partitioning_only_before_the_read_set() -> crate::error::Result<()> {
+    let mut mixed = Plan::new()
+        .min_length(1)
+        .step(FirstRecordOnlyDefinition)
+        .build()?;
+    assert!(
+        mixed.parallel(2)?.is_none(),
+        "a separate first-record decision per partition would change the result"
+    );
+
+    let mut bounded = Plan::new()
+        .min_length(1)
+        .read_set_transform(ForwardSet)
+        .step(FirstRecordOnlyDefinition)
+        .orphan_policy(OrphanPolicy::EmitOrphan)
+        .build()?;
+    let mut observer = RunObserver::new("ordered".into());
+    bounded.bind(&mut observer)?;
+    let mut emitted = Vec::new();
+    let mut sink = |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+        emitted.extend(outcome.emitted().map(|r| r.sequence().to_vec()));
+        Ok(())
+    };
+    let pairs = vec![pair(b"AAAA", b"CCCC"); 256];
+    bounded
+        .parallel(2)?
+        .expect("independent initial segment")
+        .execute(&pairs, &mut observer, &mut sink, |_| {})?;
+    let stats = bounded.finish(&mut observer, &mut sink)?;
+    assert_eq!(stats[0].ingested, 256);
+    assert_eq!(emitted, [b"AAAA"]);
+    Ok(())
+}

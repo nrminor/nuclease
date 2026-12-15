@@ -1,5 +1,35 @@
 use super::*;
 
+#[test]
+fn split_plan_runs_through_binning_but_stops_at_the_first_rejection() -> Result<()> {
+    let settings = serde_json::from_str(
+        r#"{"merge_pairs":true,"adapter_preset":"illumina-truseq","bin_qualities":3,"min_length":1}"#,
+    )?;
+    let mut plan = build_plan(&settings, RunLayout::Paired, None, None)?;
+    let mut observer = RunObserver::new("split".into());
+    plan.bind(&mut observer)?;
+    let good = RecordView::new(b"a", b"ACGTAC", b"IIIIII");
+    let bad = RecordView::new(b"b", b"NNNNNN", b"IIIIII");
+    let pairs = [good, bad, good].map(|r| RecordPair::try_new(r.into(), r.into()).expect("mates"));
+    let mut emitted = Vec::new();
+    let mut sink = |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+        emitted.push(outcome.emitted().count());
+        Ok(())
+    };
+    plan.parallel(2)?
+        .expect("all configured steps support independent execution")
+        .execute(&pairs, &mut observer, &mut sink, |_| {})?;
+    plan.finish(&mut observer, &mut sink)?;
+
+    assert_eq!(emitted, [2, 0, 2]);
+    let stages = observer.plan().expect("bound plan").stages();
+    assert_eq!(stages[0].entered().units(), 3);
+    let last = stages.last().expect("binning");
+    assert_eq!(last.code(), "quality_bin");
+    assert_eq!(last.entered().units(), 2);
+    Ok(())
+}
+
 fn execute_configured_plan(
     mut plan: ExecutablePlan,
     units: &[ActiveUnit<'_>],

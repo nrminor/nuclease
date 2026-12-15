@@ -1,5 +1,6 @@
 //! Logical authoring and execution substrate for streaming preprocessing plans.
 
+mod batch;
 mod step;
 mod worker;
 
@@ -8,7 +9,7 @@ use std::sync::Arc;
 use bumpalo::Bump;
 
 pub(crate) use self::step::{FilterStep, PairTransformStep, TransformStep};
-use self::worker::Worker;
+use self::worker::{Reporting, Worker};
 
 use crate::{
     control::RunControl,
@@ -242,14 +243,14 @@ pub(crate) enum StepOutcome<'a> {
 /// Execution state for one input. Only the coordinator can publish observations.
 pub(crate) struct StepContext<'a, 'observer> {
     arena: &'a TransformArena,
-    observer: &'observer mut RunObserver,
+    reporting: Reporting<'observer>,
     orphan_policy: OrphanPolicy,
     rejection_count: usize,
 }
 
 impl StepContext<'_, '_> {
     fn record(&mut self, observation: Observation) -> Result<()> {
-        observation.apply(self.observer)
+        self.reporting.record(observation)
     }
 
     fn record_rejection(&mut self, code: &'static str) -> Result<()> {
@@ -311,7 +312,7 @@ pub(crate) trait ReadSetTransform: Send + 'static {
 }
 
 enum LogicalPlanItem {
-    PerUnit(Box<dyn PrepareExecutionStep>),
+    PerUnit(Arc<dyn PrepareExecutionStep>),
     ReadSet(Box<dyn PrepareExecutionStep<dyn ReadSetTransform>>),
 }
 
@@ -341,6 +342,13 @@ pub(crate) trait PrepareExecutionStep<T: ?Sized = dyn ExecutionStep>:
 {
     /// Prepare one independent execution instance, releasing partial resources on failure.
     fn prepare(&self) -> Result<Box<T>>;
+
+    /// Opt in only if fresh workers preserve decisions and errors across any
+    /// partition. Preparation and evaluation must have no external effects,
+    /// even if the caller discards a speculative result.
+    fn independent(&self) -> bool {
+        false
+    }
 }
 
 /// Reusable preprocessing plan definitions.
@@ -386,7 +394,7 @@ impl BuildPlan for Plan {
 
     fn step<O: PrepareExecutionStep>(mut self, op: O) -> Self {
         self.definitions
-            .push(LogicalPlanItem::PerUnit(Box::new(op)));
+            .push(LogicalPlanItem::PerUnit(Arc::new(op)));
         self
     }
 
@@ -428,6 +436,21 @@ impl BuildPlan for Plan {
             }
         }
 
+        // Only the initial segment receives independent input. Later steps
+        // always run as part of an ordered read-set continuation.
+        let initial = self.definitions.iter().map_while(|item| match item {
+            LogicalPlanItem::PerUnit(definition) => Some(definition),
+            LogicalPlanItem::ReadSet(_) => None,
+        });
+        if initial.clone().all(|definition| definition.independent()) {
+            plan.factories = plan
+                .worker
+                .steps
+                .iter()
+                .zip(initial)
+                .map(|(step, definition)| (step.id, Arc::clone(definition)))
+                .collect();
+        }
         Ok(plan)
     }
 }
@@ -523,6 +546,7 @@ pub(crate) trait Execute {
 /// The built-in executable plan, owning ordinary steps, scratch, and set boundaries.
 pub(crate) struct ExecutablePlan {
     worker: Worker,
+    factories: Vec<(StageId, Arc<dyn PrepareExecutionStep>)>,
     arena: TransformArena,
     failed: bool,
     boundary: Option<Box<ReadSetStage>>,
@@ -557,6 +581,7 @@ impl ExecutablePlan {
                 policy,
                 control: RunControl::default(),
             },
+            factories: Vec::new(),
             arena: TransformArena::new(),
             failed: false,
             boundary: None,
@@ -775,7 +800,9 @@ impl ExecutablePlan {
         self.failed = true;
         self.worker.control.check()?;
         self.arena.reset();
-        let decision = self.worker.evaluate(unit, &self.arena, observer)?;
+        let decision = self
+            .worker
+            .evaluate(unit, &self.arena, Reporting::Immediate(observer))?;
         let mut destination = Destination {
             boundary: self.boundary.as_deref_mut(),
             observer,
