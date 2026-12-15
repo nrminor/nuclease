@@ -175,6 +175,37 @@ fn singles_sort_and_deduplicate_across_spills() {
 }
 
 #[test]
+fn long_reads_survive_intermediate_merges_before_deduplication() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let mut cfg = config(false, true);
+    cfg.memory_budget = 1;
+    cfg.temp_dir = Some(dir.path().to_owned());
+    let mut worker = cfg.prepare().expect("prepare");
+    let mut output = Collect::default();
+    let sequence = vec![b'A'; 150_000];
+    let quality = vec![b'I'; sequence.len()];
+
+    // Exceed the default 128-way merge fan-in without a large fixture.
+    let long = RecordView::new(b"long", &sequence, &quality);
+    let short = RecordView::new(b"short", b"T", b"I");
+    for record in std::iter::repeat_n(long, 8).chain(std::iter::repeat_n(short, 122)) {
+        worker
+            .ingest(ActiveUnit::Single(record), &mut output)
+            .expect("ingest");
+    }
+    assert!(std::fs::read_dir(dir.path()).expect("runs").count() > 128);
+
+    worker
+        .finish(&mut output, &RunControl::default())
+        .expect("drain");
+
+    assert_eq!(output.units.len(), 2);
+    assert_eq!(output.units[0][0], (b"long".to_vec(), sequence, quality));
+    assert_eq!(output.units[1][0].0, b"short");
+    assert_eq!(std::fs::read_dir(dir.path()).expect("cleanup").count(), 0);
+}
+
+#[test]
 fn pair_dedup_across_spilled_runs() {
     let dir = tempfile::tempdir().expect("temporary directory");
     let mut cfg = config(true, true);
