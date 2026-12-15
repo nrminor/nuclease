@@ -2,6 +2,7 @@ mod admission;
 mod completion;
 mod input;
 mod planning;
+mod split;
 #[cfg(feature = "server")]
 mod uploads;
 

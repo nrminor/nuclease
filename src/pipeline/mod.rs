@@ -72,6 +72,10 @@ enum PairedSource {
 }
 
 enum PairedReaders {
+    Files {
+        left: File,
+        right: File,
+    },
     Interleaved(Box<dyn std::io::Read + Send>),
 
     Split {
@@ -639,9 +643,9 @@ impl PairedEndContext {
                 input1: r1,
                 input2: r2,
             },
-            readers: PairedReaders::Split {
-                left: Box::new(reader1),
-                right: Box::new(reader2),
+            readers: PairedReaders::Files {
+                left: reader1,
+                right: reader2,
             },
             output,
         })
@@ -679,6 +683,11 @@ impl PairedEndContext {
         let started_at = Instant::now();
 
         let input = match readers {
+            PairedReaders::Files { left, right } => {
+                let available = std::thread::available_parallelism().map_or(1, usize::from);
+                let limits = paired::Limits::automatic(available);
+                Input::Paired(paired::Input::files(left, right, &source, limits)?)
+            }
             PairedReaders::Interleaved(reader) => {
                 Input::Paired(paired::Input::interleaved(reader, &source)?)
             }

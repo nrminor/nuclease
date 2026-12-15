@@ -4,7 +4,7 @@ mod admission;
 mod interleaved;
 mod split;
 
-use std::io::Read;
+use std::{fs::File, io::Read};
 
 use crate::{
     error::{InternalError, PairedInputLayout, Result},
@@ -15,6 +15,34 @@ use crate::{
 
 pub(super) use self::admission::Admission;
 
+/// Split-file resources. Zero workers requests ordinary lockstep execution.
+pub(super) struct Limits {
+    pub(super) workers: usize,
+    buffers: Buffers,
+}
+
+#[derive(Clone, Copy)]
+struct Buffers {
+    depth: usize,
+    bytes: usize,
+    records: usize,
+}
+
+impl Limits {
+    pub(super) fn automatic(available: usize) -> Self {
+        // Count both scoped readers and the caller in the pipeline ceiling.
+        let threads = (available / 2).min(7);
+        Self {
+            workers: threads.saturating_sub(3),
+            buffers: Buffers {
+                depth: 2,
+                bytes: 2 * 1024 * 1024,
+                records: 4096,
+            },
+        }
+    }
+}
+
 /// Constructors establish that reader layout agrees with input provenance.
 pub(super) struct Input<'a> {
     source: &'a PairedSource,
@@ -23,6 +51,7 @@ pub(super) struct Input<'a> {
 
 enum Readers {
     Split {
+        limits: Option<Limits>,
         left: Box<dyn Read + Send>,
         right: Box<dyn Read + Send>,
     },
@@ -52,7 +81,30 @@ impl<'a> Input<'a> {
 
         Ok(Self {
             source,
-            readers: Readers::Split { left, right },
+            readers: Readers::Split {
+                left,
+                right,
+                limits: None,
+            },
+        })
+    }
+
+    pub(super) fn files(
+        left: File,
+        right: File,
+        source: &'a PairedSource,
+        limits: Limits,
+    ) -> Result<Self> {
+        Self::check_layout(source, PairedInputLayout::Split)?;
+        let regular_files = left.metadata().is_ok_and(|m| m.is_file())
+            && right.metadata().is_ok_and(|m| m.is_file());
+        Ok(Self {
+            source,
+            readers: Readers::Split {
+                left: Box::new(left),
+                right: Box::new(right),
+                limits: (regular_files && limits.workers > 0).then_some(limits),
+            },
         })
     }
 
@@ -93,10 +145,19 @@ pub(super) fn run(
     run.control.check()?;
 
     match input.readers {
-        Readers::Split { left, right } => {
-            let mut reader = split::Reader::open(left, right, &admission, run.control, observer)?;
+        Readers::Split {
+            left,
+            right,
+            limits,
+        } => {
+            let mut reader = split::Reader::open((left, right), &admission, run.control, observer)?;
+            if let Some(limits) = limits
+                && reader.try_parallel(&limits, run, observer, output)?
+            {
+                return Ok(());
+            }
 
-            while let Step::Continue = reader.step(&admission, run, observer, output)? {}
+            while let Step::Continue = reader.step(run, observer, output)? {}
         }
         Readers::Interleaved(input) => {
             let mut reader = interleaved::Reader::open(input, &admission, observer)?;

@@ -14,15 +14,29 @@ use crate::{
     record::{LeftMate, MateRecord, MateSide, RecordPair, RecordView, RightMate},
 };
 
+pub(super) trait SlotRecord {
+    fn format(&self) -> Format;
+    fn sequence_len(&self) -> usize;
+}
+
+impl SlotRecord for SequenceRecord<'_> {
+    fn format(&self) -> Format {
+        self.format()
+    }
+    fn sequence_len(&self) -> usize {
+        self.raw_seq().len()
+    }
+}
+
 /// Length failures retain their physical slot until both mates are classified.
-enum MateSlot<'a> {
-    Fastq(SequenceRecord<'a>),
+enum MateSlot<R> {
+    Fastq(R),
 
     UnequalLengths(ParseError),
 }
 
 pub(in crate::pipeline) struct Admission<'a> {
-    source: &'a PairedSource,
+    pub(super) source: &'a PairedSource,
     policy: AdmissionPolicy,
 }
 
@@ -204,6 +218,15 @@ impl<'source> Admission<'source> {
             Err(error) => error,
         };
 
+        self.invalid_pair(error, observer)?;
+        Ok(None)
+    }
+
+    pub(super) fn invalid_pair(
+        &self,
+        error: PairConstructionError,
+        observer: &mut RunObserver,
+    ) -> Result<()> {
         observer.invalid_pairs += 1;
 
         let continued = self.policy == AdmissionPolicy::Skip;
@@ -241,7 +264,7 @@ impl<'source> Admission<'source> {
                     tracing::warn!("further invalid-input warnings suppressed");
                 }
 
-                Ok(None)
+                Ok(())
             }
 
             AdmissionPolicy::Error => Err(error::constructors::pair_construction_error(
@@ -404,13 +427,13 @@ impl<'a> Admission<'a> {
         }
     }
 
-    pub(super) fn parsed_slot<'record>(
+    pub(super) fn parsed_slot<R: SlotRecord>(
         &self,
-        slot: std::result::Result<SequenceRecord<'record>, ParseError>,
+        slot: std::result::Result<R, ParseError>,
         mate: MateSide,
         observer: &mut RunObserver,
         interleaved: bool,
-    ) -> Result<SequenceRecord<'record>> {
+    ) -> Result<R> {
         match slot {
             Ok(record) if record.format() == Format::Fastq => Ok(record),
 
@@ -434,13 +457,19 @@ impl<'a> Admission<'a> {
         }
     }
 
-    /// Both wrappers stay alive in the reader step until execution returns.
-    pub(super) fn split_slots<'left, 'right>(
+    pub(super) fn split_slots<L: SlotRecord, R: SlotRecord>(
         &self,
-        left: std::result::Result<SequenceRecord<'left>, ParseError>,
-        right: std::result::Result<SequenceRecord<'right>, ParseError>,
+        left: std::result::Result<L, ParseError>,
+        right: std::result::Result<R, ParseError>,
         observer: &mut RunObserver,
-    ) -> Result<(SequenceRecord<'left>, SequenceRecord<'right>)> {
+    ) -> Result<(L, R)> {
+        let (left, right) = match (left, right) {
+            (Ok(l), Ok(r)) if l.format() == Format::Fastq && r.format() == Format::Fastq => {
+                observer.record_pair(l.sequence_len(), r.sequence_len());
+                return Ok((l, r));
+            }
+            slots => slots,
+        };
         observer.pairs_seen += 1;
 
         let (left, right) = match (left, right) {
@@ -500,14 +529,14 @@ impl<'a> Admission<'a> {
         Ok((left, right))
     }
 
-    fn classify_left<'record>(
+    fn classify_left<R: SlotRecord>(
         &self,
-        left: std::result::Result<SequenceRecord<'record>, ParseError>,
+        left: std::result::Result<R, ParseError>,
         observer: &mut RunObserver,
-    ) -> Result<MateSlot<'record>> {
+    ) -> Result<MateSlot<R>> {
         match left {
             Ok(record) if record.format() == Format::Fastq => {
-                observer.record_seen(record.raw_seq().len());
+                observer.record_seen(record.sequence_len());
 
                 Ok(MateSlot::Fastq(record))
             }
@@ -524,15 +553,15 @@ impl<'a> Admission<'a> {
         }
     }
 
-    fn classify_right<'record>(
+    fn classify_right<R: SlotRecord>(
         &self,
-        right: std::result::Result<SequenceRecord<'record>, ParseError>,
-        left: &MateSlot<'_>,
+        right: std::result::Result<R, ParseError>,
+        left: &MateSlot<impl SlotRecord>,
         observer: &mut RunObserver,
-    ) -> Result<MateSlot<'record>> {
+    ) -> Result<MateSlot<R>> {
         match right {
             Ok(record) if record.format() == Format::Fastq => {
-                observer.record_seen(record.raw_seq().len());
+                observer.record_seen(record.sequence_len());
 
                 Ok(MateSlot::Fastq(record))
             }

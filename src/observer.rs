@@ -704,6 +704,13 @@ impl RunObserver {
         self.invalid_input.install_report(report);
     }
 
+    /// A complete physical pair, whether or not it passes validation.
+    pub(crate) fn record_pair(&mut self, left_bases: usize, right_bases: usize) {
+        self.pairs_seen += 1;
+        self.record_seen(left_bases);
+        self.record_seen(right_bases);
+    }
+
     /// Increment counters for one observed record of `bases` length.
     pub fn record_seen(&mut self, bases: usize) {
         self.reads_seen += 1;
