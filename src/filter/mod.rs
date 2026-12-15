@@ -223,8 +223,7 @@ impl ReadFilter for MinEntropy {
     type Reason = LowEntropy;
 
     fn evaluate(&mut self, record: &RecordView<'_>) -> Result<(), Self::Reason> {
-        let observed = shannon_entropy(record.sequence());
-        if observed < self.min_entropy {
+        if self.min_entropy > 0.0 && shannon_entropy(record.sequence()) < self.min_entropy {
             Err(LowEntropy {})
         } else {
             Ok(())

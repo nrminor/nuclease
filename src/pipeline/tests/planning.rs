@@ -63,6 +63,34 @@ fn execute_configured_plan(
 }
 
 #[test]
+fn entropy_stage_reports_traffic_even_when_disabled() -> Result<()> {
+    let read = RecordView::new(b"read", b"AAAA", b"IIII");
+    for (threshold, kept) in [(0.0, 1), (0.01, 0)] {
+        let settings = ProcessingSettings {
+            min_length: 1,
+            min_entropy: threshold,
+            ..ProcessingSettings::default()
+        };
+        let mut plan = build_plan(&settings, RunLayout::Single, None, None)?;
+        let mut observer = RunObserver::new("entropy".into());
+        plan.bind(&mut observer)?;
+        let mut sink = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| Ok(());
+        plan.execute(ActiveUnit::Single(read), &mut observer, &mut sink)?;
+        plan.finish(&mut observer, &mut sink)?;
+
+        let stages = observer.plan().expect("bound plan").stages();
+        let entropy = stages
+            .iter()
+            .find(|stage| stage.code() == "min_entropy")
+            .expect("entropy stage");
+        assert_eq!(entropy.entered().records(), 1);
+        assert_eq!(entropy.emitted().records(), kept);
+        assert_eq!(observer.reads_rejected, 1 - kept);
+    }
+    Ok(())
+}
+
+#[test]
 fn scientific_sorting_settings_require_resources() -> Result<()> {
     let settings: ProcessingSettings = serde_json::from_str(r#"{"dedup":true}"#)?;
     assert!(build_plan(&settings, RunLayout::Single, None, None).is_err());
