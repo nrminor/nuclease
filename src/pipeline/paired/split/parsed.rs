@@ -37,55 +37,80 @@ struct Feed {
 }
 
 pub(super) enum Part<'a> {
-    Records(&'a [SeqRecordView<'a>]),
+    Records(Rows<'a>),
     Error(ParseError),
     Unsupported(Format),
     Eof,
 }
 
-struct Window<'a> {
-    rows: Vec<SeqRecordView<'a>>,
-    pos: usize,
-    end: Option<Part<'a>>,
+pub(super) enum Rows<'a> {
+    Batch(&'a SeqRecordArena, std::ops::Range<usize>),
+    Large(SeqRecordView<'a>),
 }
 
-impl Page {
-    fn window(&mut self) -> Window<'_> {
-        let mut window = Window {
-            rows: Vec::new(),
-            pos: 0,
-            end: None,
-        };
+impl<'a> Rows<'a> {
+    pub(super) fn len(&self) -> usize {
         match self {
-            Self::Records(arena) => window.rows = arena.reads().collect(),
-            Self::Large { record, .. } => window.rows.push(record.as_view()),
-            Self::Unsupported(format) => window.end = Some(Part::Unsupported(*format)),
-            Self::Error(error) => window.end = Some(Part::Error(error.clone())),
-            Self::Eof => window.end = Some(Part::Eof),
+            Self::Batch(_, indices) => indices.len(),
+            Self::Large(_) => 1,
         }
-        window
+    }
+
+    pub(super) fn get(&self, index: usize) -> Result<SeqRecordView<'a>> {
+        match self {
+            Self::Batch(arena, indices) if index < indices.len() => {
+                arena.get_read(indices.start + index)
+            }
+            Self::Large(view) if index == 0 => Some(*view),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            InternalError::PlanInvariant {
+                detail: "missing record in aligned reader batch".into(),
+            }
+            .into()
+        })
     }
 }
 
-impl Window<'_> {
-    fn remaining(&self) -> usize {
-        self.rows.len() - self.pos
+/// Keep an unmatched suffix on its original page until the other mate catches up.
+struct Cursor {
+    page: Page,
+    position: usize,
+}
+
+impl Cursor {
+    fn new(page: Page) -> Self {
+        Self { page, position: 0 }
     }
 
-    fn exhausted(&self) -> bool {
-        self.remaining() == 0 && self.end.is_none()
+    fn remaining(&self) -> usize {
+        match &self.page {
+            Page::Records(arena) => arena.reads().len() - self.position,
+            Page::Eof => 0,
+            _ => 1 - self.position,
+        }
     }
 
     fn take(&mut self, count: usize) -> Part<'_> {
-        if matches!(self.end, Some(Part::Eof)) {
-            return Part::Eof;
+        let start = self.position;
+        if !matches!(self.page, Page::Eof) {
+            self.position += count;
         }
-        if let Some(end) = self.end.take() {
-            return end;
+        match &self.page {
+            Page::Records(arena) => Part::Records(Rows::Batch(arena, start..self.position)),
+            Page::Large { record, .. } => Part::Records(Rows::Large(record.as_view())),
+            Page::Unsupported(format) => Part::Unsupported(*format),
+            Page::Error(error) => Part::Error(error.clone()),
+            Page::Eof => Part::Eof,
         }
-        let start = self.pos;
-        self.pos += count;
-        Part::Records(&self.rows[start..self.pos])
+    }
+
+    fn advance(self, feed: &Feed) -> Result<Self> {
+        if self.remaining() == 0 && !matches!(self.page, Page::Eof) {
+            return feed.advance(self.page).map(Self::new);
+        }
+        Ok(self)
     }
 }
 
@@ -116,8 +141,8 @@ fn paired(
 ) -> Result<()> {
     left.seed();
     right.seed();
-    let (mut left_page, mut right_page) = (left.recv()?, right.recv()?);
-    let (mut l, mut r) = (left_page.window(), right_page.window());
+    let mut l = Cursor::new(left.recv()?);
+    let mut r = Cursor::new(right.recv()?);
     loop {
         let count = l.remaining().min(r.remaining()).max(1);
         let (first, second) = (l.take(count), r.take(count));
@@ -130,16 +155,8 @@ fn paired(
         if terminal {
             return Ok(());
         }
-        if l.exhausted() {
-            drop(l);
-            left_page = left.advance(left_page)?;
-            l = left_page.window();
-        }
-        if r.exhausted() {
-            drop(r);
-            right_page = right.advance(right_page)?;
-            r = right_page.window();
-        }
+        l = l.advance(left)?;
+        r = r.advance(right)?;
     }
 }
 

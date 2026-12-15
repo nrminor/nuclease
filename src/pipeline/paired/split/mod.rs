@@ -27,7 +27,8 @@ use crate::{
     record::{InputSource, MateSide, RecordPair, RecordView},
 };
 
-type Slot<'a> = Option<std::result::Result<SequenceRecord<'a>, ParseError>>;
+type Slot<R> = Option<std::result::Result<R, ParseError>>;
+type InputSlots<'a> = (Slot<SequenceRecord<'a>>, Slot<SequenceRecord<'a>>);
 
 fn record<'a>(input: &SeqRecordView<'a>, source: InputSource<'a>) -> RecordView<'a> {
     RecordView::new(input.name(), input.sequence(), input.quality()).with_source(source)
@@ -54,16 +55,13 @@ impl SlotRecord for Edge<'_> {
     }
 }
 
-fn edge<'a>(
-    part: Part<'a>,
-    source: InputSource<'a>,
-) -> Option<std::result::Result<Edge<'a>, ParseError>> {
-    match part {
+fn edge<'a>(part: Part<'a>, source: InputSource<'a>) -> Result<Slot<Edge<'a>>> {
+    Ok(match part {
         Part::Eof => None,
         Part::Error(error) => Some(Err(error)),
         Part::Unsupported(format) => Some(Ok(Edge::Unsupported(format))),
-        Part::Records(rows) => Some(Ok(Edge::Present(record(&rows[0], source)))),
-    }
+        Part::Records(rows) => Some(Ok(Edge::Present(record(&rows.get(0)?, source)))),
+    })
 }
 
 impl Admission<'_> {
@@ -74,7 +72,7 @@ impl Admission<'_> {
         observer: &mut RunObserver,
     ) -> Result<()> {
         let source = self.source.input_source();
-        let (slot, mate) = match (edge(left, source), edge(right, source)) {
+        let (slot, mate) = match (edge(left, source)?, edge(right, source)?) {
             (Some(l), Some(r)) => {
                 return self.split_slots(l, r, observer).map(|_| ());
             }
@@ -164,9 +162,9 @@ impl<'a> Reader<'a> {
                 };
 
                 let mut pairs = Vec::with_capacity(r1.len());
-                for (x, y) in r1.iter().zip(*r2) {
-                    let left = record(x, source);
-                    let right = record(y, source);
+                for index in 0..r1.len() {
+                    let left = record(&r1.get(index)?, source);
+                    let right = record(&r2.get(index)?, source);
                     match RecordPair::try_new(left.into(), right.into()) {
                         Ok(pair) => pairs.push(pair),
                         Err(error) => {
@@ -183,7 +181,7 @@ impl<'a> Reader<'a> {
         )
     }
 
-    fn next_slots(&mut self, control: &RunControl) -> Result<(Slot<'_>, Slot<'_>)> {
+    fn next_slots(&mut self, control: &RunControl) -> Result<InputSlots<'_>> {
         control.check()?;
 
         let left = self.left.next();
@@ -199,7 +197,7 @@ impl<'a> Reader<'a> {
 impl Admission<'_> {
     fn handle(
         &self,
-        (left, right): (Slot<'_>, Slot<'_>),
+        (left, right): InputSlots<'_>,
         run: &mut Run<'_>,
         observer: &mut RunObserver,
         output: &mut dyn UnitOutput,
