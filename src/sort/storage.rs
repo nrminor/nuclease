@@ -3,7 +3,7 @@
 use spillover::{dedup::NoDedup, merge::MergeConfig};
 use spillover_bio::{
     Builder, DryIceCodec, ReadPair, SeqRecordView,
-    codec::OrphanPairCodec,
+    codec::{Compression, OrphanPairCodec},
     radix::RadixThenRefine,
     sort::{
         ILLUMINA_ORPHAN_PAIR_ORDER, KeyedArenaSorter, OrphanPairSequenceOrder, SequenceOrder,
@@ -11,7 +11,7 @@ use spillover_bio::{
     },
 };
 
-use super::{SortConfig, invariant, sort_error};
+use super::{SortConfig, SpillCompression, invariant, sort_error};
 use crate::{error::Result, record::RecordView};
 
 type SingleSorter =
@@ -23,6 +23,20 @@ type PairSorter = KeyedArenaSorter<PairOrder, OrphanPairCodec<DryIceCodec>>;
 // accumulate during a merge. Flush by logical bytes, between whole records.
 const BLOCK_TARGET_BYTES: usize = 1024 * 1024;
 
+impl SpillCompression {
+    fn codec(self) -> DryIceCodec {
+        let compression = match self {
+            Self::Zstd => Compression::Zstd,
+            Self::Lz4 => Compression::Lz4,
+            Self::Snappy => Compression::Snappy,
+            Self::None => Compression::None,
+        };
+        DryIceCodec::new()
+            .with_block_bytes(BLOCK_TARGET_BYTES)
+            .compression(compression)
+    }
+}
+
 pub(super) enum Storage {
     Single(SingleSorter),
     Pair(PairSorter),
@@ -30,11 +44,12 @@ pub(super) enum Storage {
 
 impl Storage {
     pub(super) fn new(config: &SortConfig) -> Self {
+        let resources = &config.resources;
         let mut merge = MergeConfig::default();
-        merge.temp_dir.clone_from(&config.temp_dir);
-        let codec = DryIceCodec::new().with_block_bytes(BLOCK_TARGET_BYTES);
+        merge.temp_dir.clone_from(&resources.temp_dir);
+        let codec = resources.compression.codec();
         let builder = Builder::new()
-            .measured_budget(config.memory_budget)
+            .measured_budget(resources.memory_budget)
             .merge_config(merge);
 
         // Preserve the original tie-breaks: dedup keeps the first sorted unit.

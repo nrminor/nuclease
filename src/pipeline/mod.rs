@@ -19,9 +19,7 @@ use crate::{
     config::{ProcessingContext, ProcessingSettings},
     control::RunControl,
     ena::{Accession, EnaClient, EnaInput},
-    error::{
-        InputOrigin, InternalError, PairedInputLayout, Result, UnavailableInputError, UsageError,
-    },
+    error::{InputOrigin, InternalError, PairedInputLayout, Result, UnavailableInputError},
     filter::{
         MaxNsFilter, MinEntropyFilter, MinLengthFilter, MinMeanQualityFilter,
         minimizer::MinimizerFilter,
@@ -37,7 +35,7 @@ use crate::{
     quality::{QualityBinTransform, QualityTrimTransform},
     record::InputSource,
     report::{self, RunContext as RunSummaryContext, RunLayout},
-    sort::SortConfig,
+    sort::{SortConfig, SortResources},
 };
 
 enum SingleSource {
@@ -246,7 +244,7 @@ struct PairedEndContext {
 struct RunConfig {
     processing: ProcessingSettings,
     selection: Option<MinimizerFilter>,
-    sorting: Option<SortConfig>,
+    sorting: Option<SortResources>,
     split: SplitArgs,
     progress_every: u64,
     summary: Option<PathBuf>,
@@ -263,20 +261,7 @@ impl TryFrom<&Cli> for RunConfig {
             invalid_input_report: cli.invalid_input_report.is_some(),
         })?;
 
-        let sorting = cli.processing.sort || cli.processing.dedup;
-        if !sorting
-            && (cli.sorting.sort_memory_mib.is_some() || cli.sorting.sort_temp_dir.is_some())
-        {
-            return Err(UsageError::SortResourcesWithoutOperation.into());
-        }
-
-        let sort_memory_bytes = cli
-            .sorting
-            .sort_memory_mib
-            .unwrap_or(1024)
-            .checked_mul(1024 * 1024)
-            .filter(|bytes| *bytes > 0)
-            .ok_or(UsageError::SortMemoryBudget)?;
+        let sorting = cli.sort_resources()?;
 
         Ok(Self {
             processing: cli.processing.clone(),
@@ -305,12 +290,7 @@ impl TryFrom<&Cli> for RunConfig {
                     cli.invalid_input_report.as_deref(),
                 ])?,
             split: cli.split,
-            sorting: sorting.then(|| SortConfig {
-                paired: false,
-                memory_budget: sort_memory_bytes,
-                temp_dir: cli.sorting.sort_temp_dir.clone(),
-                dedup: cli.processing.dedup,
-            }),
+            sorting,
             progress_every: cli.progress_every,
             summary: cli.summary.clone(),
             invalid_input_report: cli.invalid_input_report.clone(),
@@ -397,7 +377,7 @@ pub(crate) fn build_plan(
     settings: &ProcessingSettings,
     layout: RunLayout,
     selection: Option<&MinimizerFilter>,
-    sorting: Option<&SortConfig>,
+    sorting: Option<&SortResources>,
 ) -> Result<ExecutablePlan> {
     settings.validate_layout(layout)?;
 
@@ -468,9 +448,8 @@ pub(crate) fn build_plan(
 
         plan.read_set_transform(SortConfig {
             paired: layout == RunLayout::Paired,
-            memory_budget: sorting.memory_budget,
-            temp_dir: sorting.temp_dir.clone(),
             dedup: settings.dedup,
+            resources: sorting.clone(),
         })
     } else {
         plan
@@ -824,7 +803,7 @@ impl<'a> Run<'a> {
         let guard = DropGuard::new(self.control, RunControl::cancel);
 
         if self.settings.on_invalid_input != crate::config::AdmissionPolicy::Error {
-            return Err(UsageError::UploadedSkipUnsupported.into());
+            return Err(crate::error::UsageError::UploadedSkipUnsupported.into());
         }
 
         let result = match self.layout {

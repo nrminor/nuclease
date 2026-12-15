@@ -34,8 +34,7 @@ fn dedup_boundary_counts_exclude_downstream_single_read_rejections() -> Result<(
         .read_set_transform(SortConfig {
             paired: false,
             dedup: true,
-            memory_budget: 1_048_576,
-            temp_dir: None,
+            resources: SortResources::new(1_048_576, None),
         })
         .min_length(3)
         .build()?;
@@ -105,8 +104,7 @@ fn dedup_boundary_counts_exclude_downstream_pair_rejections() -> Result<()> {
         .read_set_transform(SortConfig {
             paired: true,
             dedup: true,
-            memory_budget: 1_048_576,
-            temp_dir: None,
+            resources: SortResources::new(1_048_576, None),
         })
         .min_length(3)
         .build()?;
@@ -199,8 +197,8 @@ fn simulated_late_ena_reader_failure_aborts_sort_without_draining_or_summary() -
     let mut cli = test_cli();
     cli.processing.passthrough = true;
     cli.processing.sort = true;
-    cli.sorting.sort_memory_mib = Some(1);
-    cli.sorting.sort_temp_dir = Some(spill_dir.clone());
+    cli.sorting.memory_mib = Some(1);
+    cli.sorting.temp_dir = Some(spill_dir.clone());
     cli.summary = Some(summary_path.clone());
     let config = RunConfig::try_from(&cli)?;
     let output = OutputArgs::new(

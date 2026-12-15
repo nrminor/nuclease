@@ -24,7 +24,7 @@ use crate::{
         input::{self, InputFailure, InputFailureCapture},
         runtime::Work,
     },
-    sort::SortConfig,
+    sort::SortResources,
 };
 
 pub(super) struct WorkerOutcome {
@@ -181,12 +181,8 @@ impl PreparedRun {
         let request = &self.request;
         let layout = request.input.layout();
 
-        let sorting = (request.processing.sort || request.processing.dedup).then(|| SortConfig {
-            paired: layout == RunLayout::Paired,
-            memory_budget: limits.sort_memory_bytes,
-            temp_dir: Some(scratch.to_path_buf()),
-            dedup: request.processing.dedup,
-        });
+        let sorting = (request.processing.sort || request.processing.dedup)
+            .then(|| SortResources::new(limits.sort_memory_bytes, Some(scratch.to_path_buf())));
 
         let plan = pipeline::build_plan(
             &request.processing,
@@ -280,7 +276,7 @@ mod tests {
             runtime::Work,
             worker::{UploadReport, WorkerOutcome},
         },
-        sort::SortConfig,
+        sort::SortResources,
     };
 
     const FASTQ: &[u8] = b"@a\nAC\n+\n!!\n";
@@ -331,12 +327,7 @@ mod tests {
         for cancel in [false, true] {
             let control = RunControl::cancellable();
             let evidence = Arc::new(OutputEvidence::default());
-            let sorting = SortConfig {
-                paired: true,
-                memory_budget: 16 * 1024 * 1024,
-                temp_dir: None,
-                dedup: false,
-            };
+            let sorting = SortResources::new(16 * 1024 * 1024, None);
 
             let reader = FailAfterPrefix {
                 prefix: Cursor::new(pair.repeat(10_000)),
@@ -443,7 +434,7 @@ mod tests {
         json: &str,
         reader: impl Read + Send + 'static,
         writer: Box<dyn Write + Send>,
-        sorting: Option<&SortConfig>,
+        sorting: Option<&SortResources>,
         control: &RunControl,
     ) -> WorkerOutcome {
         let request: RunRequest =
@@ -465,12 +456,7 @@ mod tests {
             for sort in [false, true] {
                 let control = RunControl::cancellable();
                 let evidence = Arc::new(OutputEvidence::default());
-                let sorting = SortConfig {
-                    paired: layout == "interleaved-paired",
-                    memory_budget: 16 * 1024 * 1024,
-                    temp_dir: None,
-                    dedup: false,
-                };
+                let sorting = SortResources::new(16 * 1024 * 1024, None);
                 let json = format!(
                     r#"{{"input":"{layout}","processing":{{"passthrough":true,"sort":{sort}}}}}"#
                 );
@@ -618,12 +604,7 @@ mod tests {
         let scratch = tempfile::tempdir().expect("create spill failure scratch directory");
         let not_directory = scratch.path().join("regular-file");
         fs::write(&not_directory, b"not a directory").expect("create invalid spill destination");
-        let sorting = SortConfig {
-            paired: false,
-            memory_budget: 1,
-            temp_dir: Some(not_directory),
-            dedup: false,
-        };
+        let sorting = SortResources::new(1, Some(not_directory));
         let control = RunControl::cancellable();
         let evidence = Arc::new(OutputEvidence::default());
 

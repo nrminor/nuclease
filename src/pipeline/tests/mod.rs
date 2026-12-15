@@ -46,7 +46,7 @@ use crate::{
     plan::{ActiveUnit, BuildPlan, ExecutablePlan, Execute, ExecutionOutcome, Plan, ReadSetStats},
     record::{MateSide, RecordPair, RecordView},
     report::RunLayout,
-    sort::SortConfig,
+    sort::{SortConfig, SortResources},
 };
 
 fn test_cli() -> Cli {

@@ -81,9 +81,7 @@ impl ActiveUnitSink for CancelSink<'_> {
 fn precancelled_sort_finish_releases_spills_without_emitting() {
     for paired in [false, true] {
         let dir = tempfile::tempdir().expect("temporary directory");
-        let mut cfg = config(paired, true);
-        cfg.memory_budget = 1;
-        cfg.temp_dir = Some(dir.path().to_owned());
+        let cfg = spill_dedup(paired, dir.path(), 1);
         let mut worker = cfg.prepare().expect("prepare");
         let mut output = Collect::default();
 
@@ -119,9 +117,7 @@ fn spilled_duplicate_tail_cancels_and_preserves_first_sink_failure() {
     for paired in [false, true] {
         for fail in [false, true] {
             let dir = tempfile::tempdir().expect("temporary directory");
-            let mut cfg = config(paired, true);
-            cfg.memory_budget = 1;
-            cfg.temp_dir = Some(dir.path().to_owned());
+            let cfg = spill_dedup(paired, dir.path(), 1);
             let mut worker = cfg.prepare().expect("prepare");
             let control = RunControl::cancellable();
             let mut output = CancelSink {

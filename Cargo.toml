@@ -62,7 +62,7 @@ thiserror = "2.0.19"
 same-file = "1.0.6"
 tempfile = "3.23.0"
 spillover = "=1.2.0"
-spillover-bio = "=2.0.0"
+spillover-bio = { version = "=2.0.0", features = ["zstd", "lz4", "snappy"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"], optional = true }
 futures-util = { version = "0.3.32", default-features = false, features = ["std"], optional = true }
 http-body-util = { version = "0.1.3", optional = true }

@@ -15,15 +15,42 @@ use crate::{
     plan::{ActiveUnit, ActiveUnitSink, PrepareExecutionStep, ReadSetTransform},
 };
 
+/// Compression for temporary runs, independent of the final output.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub(crate) enum SpillCompression {
+    #[default]
+    Zstd,
+    Lz4,
+    Snappy,
+    None,
+}
+
+/// Storage policy supplied by the CLI or server, not by the processing plan.
+#[derive(Clone)]
+pub(crate) struct SortResources {
+    pub(crate) memory_budget: usize,
+    pub(crate) temp_dir: Option<PathBuf>,
+    pub(crate) compression: SpillCompression,
+}
+
+impl SortResources {
+    pub(crate) fn new(memory_budget: usize, temp_dir: Option<PathBuf>) -> Self {
+        Self {
+            memory_budget,
+            temp_dir,
+            compression: SpillCompression::default(),
+        }
+    }
+}
+
 /// Reusable sorting and optional deduplication stage for singles or paired-stream units.
 ///
 /// Every admitted record must have the same provenance, including both mates;
 /// a stream with no provenance is also supported.
 pub(crate) struct SortConfig {
     pub(crate) paired: bool,
-    pub(crate) memory_budget: usize,
-    pub(crate) temp_dir: Option<PathBuf>,
     pub(crate) dedup: bool,
+    pub(crate) resources: SortResources,
 }
 
 struct SortWorker {

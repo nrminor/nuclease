@@ -7,7 +7,7 @@ use std::{path::Path, process::ExitCode};
 use spillover::{AdjacentDedup, SortedItemsError, dedup::Deduplicated, sorter::VisitSortedItems};
 
 use super::{
-    SortConfig,
+    SortConfig, SortResources,
     drain::{CheckedItems, map_visit},
     invariant,
 };
@@ -65,7 +65,14 @@ fn config(paired: bool, dedup: bool) -> SortConfig {
     SortConfig {
         paired,
         dedup,
-        memory_budget: 140_000,
-        temp_dir: None,
+        resources: SortResources::new(140_000, None),
+    }
+}
+
+fn spill_dedup(paired: bool, dir: &Path, memory_budget: usize) -> SortConfig {
+    SortConfig {
+        paired,
+        dedup: true,
+        resources: SortResources::new(memory_budget, Some(dir.to_owned())),
     }
 }

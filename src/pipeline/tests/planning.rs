@@ -219,12 +219,7 @@ fn cli_and_json_build_equivalent_single_read_plans() -> Result<()> {
             b"@good\nTGCA\n+\nIIII\n",
         ),
     ];
-    let resources = SortConfig {
-        paired: false,
-        memory_budget: 1_048_576,
-        temp_dir: None,
-        dedup: false,
-    };
+    let resources = SortResources::new(1_048_576, None);
 
     for &(flags, json, expected) in cases {
         let cli = Cli::try_parse_from(

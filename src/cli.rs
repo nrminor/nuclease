@@ -19,9 +19,10 @@ use tracing_subscriber::EnvFilter;
 use crate::{
     config::ProcessingSettings,
     ena::Accession,
-    error::{InternalError, Result},
+    error::{InternalError, Result, UsageError},
     output::{OutputArgs, OutputEncoding, OutputFormat},
     progress::ProgressMode,
+    sort::{SortResources, SpillCompression},
 };
 
 pub const INFO: &str = r"
@@ -326,21 +327,31 @@ pub struct SplitArgs {
 }
 
 /// Resource overrides for explicitly requested whole-read-set operations.
-#[derive(Clone, Debug, Default, Args)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Args)]
 pub struct SortArgs {
     /// Modeled sorting memory budget in MiB (default 1024), not a process-RSS cap.
-    #[arg(long, requires = "set_operations", value_parser = parse_sort_memory_mib,
+    #[arg(long = "sort-memory-mib", requires = "set_operations", value_parser = parse_sort_memory_mib,
         help_heading = "Sorting", value_name = "MIB")]
-    pub sort_memory_mib: Option<usize>,
+    pub memory_mib: Option<usize>,
 
     /// Directory for sorting spill files (default: upstream temporary directory).
     #[arg(
-        long,
+        long = "sort-temp-dir",
         requires = "set_operations",
         help_heading = "Sorting",
         value_name = "PATH"
     )]
-    pub sort_temp_dir: Option<PathBuf>,
+    pub temp_dir: Option<PathBuf>,
+
+    /// Compression for temporary sort runs only (default: zstd). Does not affect output encoding.
+    #[arg(
+        long = "sort-spill-compression",
+        requires = "set_operations",
+        value_enum,
+        help_heading = "Sorting",
+        value_name = "CODEC"
+    )]
+    pub spill_compression: Option<SpillCompression>,
 }
 
 fn parse_sort_memory_mib(value: &str) -> std::result::Result<usize, String> {
@@ -450,6 +461,30 @@ impl Cli {
         }
     }
 
+    /// Resolve storage overrides only when the plan calls for a sort.
+    pub(crate) fn sort_resources(&self) -> Result<Option<SortResources>> {
+        if !self.processing.sort && !self.processing.dedup {
+            return if self.sorting == SortArgs::default() {
+                Ok(None)
+            } else {
+                Err(UsageError::SortResourcesWithoutOperation.into())
+            };
+        }
+
+        let memory_budget = self
+            .sorting
+            .memory_mib
+            .unwrap_or(1024)
+            .checked_mul(1024 * 1024)
+            .filter(|bytes| *bytes > 0)
+            .ok_or(UsageError::SortMemoryBudget)?;
+        let mut resources = SortResources::new(memory_budget, self.sorting.temp_dir.clone());
+        if let Some(compression) = self.sorting.spill_compression {
+            resources.compression = compression;
+        }
+        Ok(Some(resources))
+    }
+
     /// Convert CLI output flags into raw output arguments for typestate resolution.
     pub fn output_args(&self) -> OutputArgs {
         OutputArgs::new(
@@ -476,6 +511,7 @@ mod tests {
         ena::Accession,
         output::{OutputEncoding, OutputFormat},
         progress::ProgressMode,
+        sort::SpillCompression,
     };
 
     fn base_cli() -> Cli {
@@ -582,7 +618,7 @@ mod tests {
         let ordinary = Cli::try_parse_from(["nuclease", "--in", "reads.fastq"])
             .expect("ordinary invocation parses");
         assert!(!ordinary.processing.sort && !ordinary.processing.dedup);
-        assert_eq!(ordinary.sorting.sort_memory_mib, None);
+        assert_eq!(ordinary.sorting.memory_mib, None);
 
         for flag in ["--sort", "--dedup"] {
             let cli = Cli::try_parse_from([
@@ -596,7 +632,7 @@ mod tests {
                 "/scratch",
             ])
             .expect("either set operation permits resource overrides");
-            assert_eq!(cli.sorting.sort_memory_mib, Some(2048));
+            assert_eq!(cli.sorting.memory_mib, Some(2048));
         }
         assert!(
             Cli::try_parse_from(["nuclease", "--in", "reads.fastq", "--sort", "--dedup",]).is_ok()
@@ -610,6 +646,27 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn sorting_defaults_to_zstd_and_honors_explicit_spill_codecs() -> Result<()> {
+        for (flag, expected) in [
+            (None, SpillCompression::Zstd),
+            (Some("zstd"), SpillCompression::Zstd),
+            (Some("lz4"), SpillCompression::Lz4),
+            (Some("snappy"), SpillCompression::Snappy),
+            (Some("none"), SpillCompression::None),
+        ] {
+            let mut args = vec!["nuclease", "--in", "reads.fastq", "--sort"];
+            if let Some(value) = flag {
+                args.extend(["--sort-spill-compression", value]);
+            }
+            let resources = Cli::try_parse_from(args)?
+                .sort_resources()?
+                .expect("sort requested");
+            assert_eq!(resources.compression, expected);
+        }
+        Ok(())
     }
 
     #[test]

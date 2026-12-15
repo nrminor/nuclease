@@ -532,6 +532,7 @@ mod tests {
             r#"{"invalid_input_report": "errors.jsonl"}"#,
             r#"{"sort_memory_mib": 1024}"#,
             r#"{"sort_temp_dir": "/scratch"}"#,
+            r#"{"sort": true, "sort_spill_compression": "none"}"#,
             r#"{"bin_qualities": 4}"#,
             r#"{"bin_qualities": "5"}"#,
             r#"{"bin_qualities": 2.5}"#,

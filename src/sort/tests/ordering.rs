@@ -5,8 +5,8 @@ fn mixed_units_deduplicate_atomically_and_distinguish_absent_mates() {
     for dedup in [false, true] {
         let dir = tempfile::tempdir().expect("temporary directory");
         let mut cfg = config(true, dedup);
-        cfg.memory_budget = 1;
-        cfg.temp_dir = Some(dir.path().to_owned());
+        cfg.resources.memory_budget = 1;
+        cfg.resources.temp_dir = Some(dir.path().to_owned());
         let mut worker = cfg.prepare().expect("prepare");
         let mut output = Collect::default();
         for (name, first, second) in [

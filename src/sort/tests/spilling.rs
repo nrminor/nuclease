@@ -5,9 +5,7 @@ fn mixed_spills_preserve_payloads_sources_and_first_sorted_representatives() {
     let mut previous = None;
     for memory_budget in [1, 8 * 1024 * 1024] {
         let dir = tempfile::tempdir().expect("temporary directory");
-        let mut cfg = config(true, true);
-        cfg.memory_budget = memory_budget;
-        cfg.temp_dir = Some(dir.path().to_owned());
+        let cfg = spill_dedup(true, dir.path(), memory_budget);
         let mut worker = cfg.prepare().expect("prepare");
         let mut output = Collect::default();
         let source = InputSource::LocalInterleavedPaired {
@@ -87,9 +85,7 @@ fn mixed_spills_preserve_payloads_sources_and_first_sorted_representatives() {
 fn filter_survivors_cross_spilled_sorting_with_the_existing_orphan_policy() {
     for policy in [OrphanPolicy::DropPair, OrphanPolicy::EmitOrphan] {
         let dir = tempfile::tempdir().expect("temporary directory");
-        let mut cfg = config(true, true);
-        cfg.memory_budget = 1;
-        cfg.temp_dir = Some(dir.path().to_owned());
+        let cfg = spill_dedup(true, dir.path(), 1);
         let mut plan = Plan::new()
             .min_length(2)
             .orphan_policy(policy)
@@ -135,8 +131,7 @@ fn filter_survivors_cross_spilled_sorting_with_the_existing_orphan_policy() {
 #[test]
 fn singles_sort_and_deduplicate_across_spills() {
     let dir = tempfile::tempdir().expect("temporary directory");
-    let mut cfg = config(false, true);
-    cfg.temp_dir = Some(dir.path().to_owned());
+    let cfg = spill_dedup(false, dir.path(), 140_000);
     let mut worker = cfg.prepare().expect("prepare");
     let mut output = Collect::default();
     // Long fields force several spill runs, while case and ambiguity collide in packed keys.
@@ -177,9 +172,7 @@ fn singles_sort_and_deduplicate_across_spills() {
 #[test]
 fn long_reads_survive_intermediate_merges_before_deduplication() {
     let dir = tempfile::tempdir().expect("temporary directory");
-    let mut cfg = config(false, true);
-    cfg.memory_budget = 1;
-    cfg.temp_dir = Some(dir.path().to_owned());
+    let cfg = spill_dedup(false, dir.path(), 1);
     let mut worker = cfg.prepare().expect("prepare");
     let mut output = Collect::default();
     let sequence = vec![b'A'; 150_000];
@@ -208,8 +201,7 @@ fn long_reads_survive_intermediate_merges_before_deduplication() {
 #[test]
 fn pair_dedup_across_spilled_runs() {
     let dir = tempfile::tempdir().expect("temporary directory");
-    let mut cfg = config(true, true);
-    cfg.temp_dir = Some(dir.path().to_owned());
+    let cfg = spill_dedup(true, dir.path(), 140_000);
     let mut worker = cfg.prepare().expect("prepare");
     let mut output = Collect::default();
     for (left_name, right_name, base) in [
@@ -248,9 +240,7 @@ fn pair_dedup_across_spilled_runs() {
 #[test]
 fn mixed_spill_drain_stops_at_the_first_sink_error_and_cleans_up() {
     let dir = tempfile::tempdir().expect("temporary directory");
-    let mut cfg = config(true, true);
-    cfg.memory_budget = 1;
-    cfg.temp_dir = Some(dir.path().to_owned());
+    let cfg = spill_dedup(true, dir.path(), 1);
     let mut plan = Plan::new()
         .read_set_transform(cfg)
         .build()
@@ -295,7 +285,7 @@ fn mixed_spill_drain_stops_at_the_first_sink_error_and_cleans_up() {
 #[test]
 fn spill_io_failure_is_not_an_internal_error() {
     let mut cfg = config(false, false);
-    cfg.temp_dir = Some(Path::new("/definitely-nonexistent-nuclease-dir").to_owned());
+    cfg.resources.temp_dir = Some(Path::new("/definitely-nonexistent-nuclease-dir").to_owned());
     let mut worker = cfg.prepare().expect("prepare");
     let mut output = Collect::default();
     let seq = vec![b'A'; 100_000];
