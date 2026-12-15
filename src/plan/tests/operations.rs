@@ -346,6 +346,10 @@ impl ReadFilter for AtomicFilter {
 }
 
 impl PrepareExecutionStep for AtomicFilter {
+    fn independent(&self) -> bool {
+        true
+    }
+
     fn prepare(&self) -> crate::error::Result<Box<dyn plan::ExecutionStep>> {
         Ok(Box::new(FilterStep(Self(self.0))))
     }
@@ -382,6 +386,41 @@ fn whole_pair_rejection_is_atomic_under_both_orphan_policies() {
         .expect("ingest");
         assert_eq!(calls.get(), 1);
     }
+}
+
+#[test]
+fn whole_pair_rejection_overflow_preserves_only_completed_decisions() -> crate::error::Result<()> {
+    let pairs = [pair(b"ACGT", b"ACGT"); 3];
+    for parallel in [false, true] {
+        let mut plan = Plan::new().step(AtomicFilter(false)).build()?;
+        let mut observer = RunObserver::new("test".into());
+        plan.bind(&mut observer)?;
+        observer.reads_rejected = u64::MAX - 3;
+        let mut events = Vec::new();
+        let mut sink = |outcome: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+            events.push(outcome.rejection_count());
+            Ok(())
+        };
+
+        let result = if parallel {
+            let mut batch = plan.parallel(2)?.expect("independent filter");
+            batch.execute(&pairs, &mut observer, &mut sink, |_| {})
+        } else {
+            plan.execute_batch(pairs.map(plan::ActiveUnit::Pair), &mut observer, &mut sink)
+        };
+
+        assert!(matches!(
+            result,
+            Err(RunError::Internal(InternalError::PlanInvariant { .. }))
+        ));
+        assert!(plan.finish(&mut observer, &mut sink).is_err());
+        assert_eq!(events, [1]);
+        assert_eq!(observer.reads_rejected, u64::MAX - 1);
+        assert_eq!(observer.rejection_counts["too_short"], 2);
+        let stage = observer.stage(StageId::new(0))?;
+        assert_eq!(stage.entered().units(), 2);
+    }
+    Ok(())
 }
 
 #[test]

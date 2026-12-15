@@ -257,7 +257,7 @@ impl StepContext<'_, '_> {
         self.record_rejection_for(code, 1)
     }
 
-    fn record_rejection_for(&mut self, code: &'static str, records: usize) -> Result<()> {
+    fn record_rejection_for(&mut self, code: &'static str, records: u64) -> Result<()> {
         self.record(Observation::Rejected(code, records))?;
         self.rejection_count += 1;
         Ok(())
@@ -723,7 +723,7 @@ impl Execute for ExecutablePlan {
 enum Observation {
     Entered(StageId, RecordCounts),
     Emitted(StageId, RecordCounts),
-    Rejected(&'static str, usize),
+    Rejected(&'static str, u64),
     Transformed(&'static str),
     Suppressed,
 }
@@ -733,11 +733,7 @@ impl Observation {
         match self {
             Self::Entered(id, counts) => observer.stage_entered(id, counts)?,
             Self::Emitted(id, counts) => observer.stage_emitted(id, counts)?,
-            Self::Rejected(code, records) => {
-                for _ in 0..records {
-                    observer.record_rejected(code);
-                }
-            }
+            Self::Rejected(code, records) => observer.record_rejected(code, records)?,
             Self::Transformed(code) => observer.record_transform(code),
             Self::Suppressed => observer.reads_suppressed += 1,
         }
