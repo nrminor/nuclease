@@ -796,10 +796,27 @@ fn paired_spills_preserve_whole_pairs_and_the_same_dedup_representatives() {
             ],
         ));
         assert!(output == expected, "{flag}: whole-pair spill equivalence");
-        assert_eq!(
-            records(&output).len(),
-            if flag == "--sort" { 600 } else { 8 }
-        );
+        let rows = records(&output);
+        if flag == "--dedup" {
+            // The input is reversed and all qualities tie. Full names decide
+            // which complete pair survives each of (A,C), (A,G), (T,C), (T,G).
+            let names: Vec<_> = rows.iter().filter_map(|row| row.lines().next()).collect();
+            assert_eq!(
+                names,
+                [
+                    "@pair-0000/1",
+                    "@pair-0000/2",
+                    "@pair-0002/1",
+                    "@pair-0002/2",
+                    "@pair-0003/1",
+                    "@pair-0003/2",
+                    "@pair-0001/1",
+                    "@pair-0001/2",
+                ]
+            );
+        } else {
+            assert_eq!(rows.len(), 600);
+        }
         assert_eq!(fs::read_dir(&spill).expect("spill directory").count(), 0);
     }
 }

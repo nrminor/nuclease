@@ -14,7 +14,7 @@ use needletail::{
     errors::ParseError,
     parser::{FastxReader, Format},
 };
-use spillover::sorter::{Buffer, BufferError, ChunkBuffer, StageInput};
+use spillover::sorter::{Buffer, BufferError};
 use spillover_bio::{SeqRecord, SeqRecordArena, SeqRecordView};
 
 use crate::{
@@ -57,7 +57,7 @@ impl Page {
             end: None,
         };
         match self {
-            Self::Records(arena) => window.rows = arena.items(),
+            Self::Records(arena) => window.rows = arena.reads().collect(),
             Self::Large { record, .. } => window.rows.push(record.as_view()),
             Self::Unsupported(format) => window.end = Some(Part::Unsupported(*format)),
             Self::Error(error) => window.end = Some(Part::Error(error.clone())),
@@ -228,7 +228,7 @@ impl Feed {
 
     fn recycle(&self, page: Page) {
         if let Page::Records(mut arena) = page {
-            (&mut arena).clear();
+            arena.clear();
             let _ = self.free.send(arena);
         } else if let Page::Large { release, .. } = page {
             let _ = release.send(());
@@ -282,8 +282,7 @@ impl Producer {
                 self.send_large(&view)?;
                 continue;
             }
-            let inserted: std::result::Result<(), BufferError> = batch.insert(&view, |_, _| Ok(()));
-            if let Err(error) = inserted {
+            if let Err(error) = batch.push(&view) {
                 break Err(ReaderFailure::Storage(error));
             }
             if batch.len() == self.buffers.records || batch.byte_len() == self.buffers.bytes {

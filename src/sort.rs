@@ -4,17 +4,18 @@ use std::{error::Error, path::PathBuf};
 
 use spillover::{
     AdjacentDedup, SortedItemsError,
-    chunk::Sequential,
     dedup::{Deduplicated, NoDedup},
     merge::MergeConfig,
-    sorter::{ByteLimit, Keyed, Sorter, VisitSortedItems},
+    sorter::VisitSortedItems,
 };
 use spillover_bio::{
-    Builder, ReadPair, SeqRecord, SeqRecordParts,
-    codec::{KeyedDryIceCodec, OrphanPairCodec},
-    key::PackedSequenceKey,
+    Builder, DryIceCodec, QualityPart, ReadPair, SeqRecord, SeqRecordView,
+    codec::OrphanPairCodec,
     radix::RadixThenRefine,
-    sort::{ILLUMINA_ORPHAN_PAIR_ORDER, OrphanPairSequenceOrder, RecordDedup, SequenceOrder},
+    sort::{
+        ILLUMINA_ORPHAN_PAIR_ORDER, KeyedArenaSorter, OrphanPairSequenceOrder, RecordDedup,
+        SequenceOrder, ThenName, ThenQuality,
+    },
 };
 
 use crate::{
@@ -24,28 +25,11 @@ use crate::{
     record::{InputSource, RecordPair, RecordView},
 };
 
-type KeyCodec = KeyedDryIceCodec<PackedSequenceKey<38>>;
-type SingleSorter = Sorter<
-    SeqRecord,
-    SequenceOrder<38>,
-    KeyCodec,
-    (),
-    NoDedup,
-    RadixThenRefine<38>,
-    Keyed,
-    ByteLimit,
->;
+type SingleSorter =
+    KeyedArenaSorter<ThenQuality<SequenceOrder<38>>, DryIceCodec, NoDedup, RadixThenRefine<38>>;
 type StoredPair = ReadPair<SeqRecord, Option<SeqRecord>>;
-type PairSorter = Sorter<
-    StoredPair,
-    OrphanPairSequenceOrder<38>,
-    OrphanPairCodec<KeyCodec>,
-    (),
-    NoDedup,
-    Sequential,
-    Keyed,
-    ByteLimit,
->;
+type PairOrder = ThenName<ThenQuality<OrphanPairSequenceOrder<38>>>;
+type PairSorter = KeyedArenaSorter<PairOrder, OrphanPairCodec<DryIceCodec>>;
 
 /// Reusable sorting and optional deduplication stage for singles or paired-stream units.
 ///
@@ -132,7 +116,8 @@ impl PrepareExecutionStep<dyn ReadSetTransform> for SortConfig {
         let storage = if self.paired {
             SortStorage::Pair(
                 Builder::new()
-                    .sort_by(ILLUMINA_ORPHAN_PAIR_ORDER)
+                    .sort_by(ILLUMINA_ORPHAN_PAIR_ORDER.then_by_quality().then_by_name())
+                    .codec(DryIceCodec::new().orphan_pairs())
                     .measured_budget(self.memory_budget)
                     .merge_config(merge)
                     .build(),
@@ -140,7 +125,7 @@ impl PrepareExecutionStep<dyn ReadSetTransform> for SortConfig {
         } else {
             SortStorage::Single(
                 Builder::new()
-                    .sort_by_illumina()
+                    .sort_by_illumina_and_quality()
                     .measured_budget(self.memory_budget)
                     .merge_config(merge)
                     .build(),
@@ -169,11 +154,11 @@ fn invariant(detail: &str) -> RunError {
     .into()
 }
 
-fn owned(record: RecordView<'_>) -> SeqRecord {
-    SeqRecord::new(record.header(), record.sequence(), record.quality())
+fn borrowed(record: RecordView<'_>) -> SeqRecordView<'_> {
+    SeqRecordView::new(record.header(), record.sequence(), record.quality())
 }
 
-fn view<'a>(record: &'a impl SeqRecordParts, source: Option<&'a OwnedSource>) -> RecordView<'a> {
+fn view<'a>(record: &'a impl QualityPart, source: Option<&'a OwnedSource>) -> RecordView<'a> {
     let record = RecordView::new(record.name(), record.sequence(), record.quality());
     match source {
         Some(source) => record.with_source(source.view()),
@@ -276,13 +261,14 @@ impl ReadSetTransform for SortWorker {
 
         match &mut self.storage {
             SortStorage::Single(sorter) => sorter
-                .push(owned(first))
+                .push(&borrowed(first))
                 .map_err(|error| sort_error("ingest", error)),
             SortStorage::Pair(sorter) => {
-                let stored = ReadPair::from_optional_mates(Some(owned(first)), second.map(owned))
-                    .ok_or_else(|| invariant("nonempty execution unit became empty"))?;
+                let stored =
+                    ReadPair::from_optional_mates(Some(borrowed(first)), second.map(borrowed))
+                        .ok_or_else(|| invariant("nonempty execution unit became empty"))?;
                 sorter
-                    .push(stored)
+                    .push(&stored)
                     .map_err(|error| sort_error("ingest", error))
             }
         }

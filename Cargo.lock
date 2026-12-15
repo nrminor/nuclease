@@ -476,10 +476,10 @@ dependencies = [
  "anyhow",
  "bincode",
  "hashbrown 0.17.1",
- "packed-seq",
+ "packed-seq 5.1.1",
  "rapidhash",
  "serde",
- "simd-minimizers",
+ "simd-minimizers 3.1.0",
  "tracing",
  "xorf",
 ]
@@ -518,11 +518,13 @@ dependencies = [
 
 [[package]]
 name = "dryice-bio"
-version = "0.1.2"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0446782ec5c100c803eb1c60133b5e0fd7d7a591baf5ce0a6697870b3be493b0"
+checksum = "34d1dc8f94debd34051ba662aa9990cffdddc8daca6b388a1b4c83c174a8ca61"
 dependencies = [
  "bitnuc",
+ "log",
+ "simd-minimizers 2.3.1",
  "thiserror",
 ]
 
@@ -1168,7 +1170,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
- "wide",
+ "wide 1.7.1",
 ]
 
 [[package]]
@@ -1245,13 +1247,34 @@ dependencies = [
 
 [[package]]
 name = "mem_dbg"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "728cc9dc97593cd22f7bc81fbef70a2d391d7a9a855e7d658b653318124a6cf0"
+dependencies = [
+ "bitflags",
+ "mem_dbg-derive 0.2.1",
+]
+
+[[package]]
+name = "mem_dbg"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b48a1086c746f4ee6ca5cb0acf856a14709bc4d2d20e03db150a12ddf2269e6d"
 dependencies = [
  "bitflags",
  "hashbrown 0.16.1",
- "mem_dbg-derive",
+ "mem_dbg-derive 0.3.4",
+]
+
+[[package]]
+name = "mem_dbg-derive"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d84f40c93b0508d5565db79a814d02d5b2545967205ce44be211592aafa34d6c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -1356,7 +1379,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
- "wide",
+ "wide 1.7.1",
 ]
 
 [[package]]
@@ -1397,14 +1420,27 @@ checksum = "d211803b9b6b570f68772237e415a029d5a50c65d382910b879fb19d3271f94d"
 
 [[package]]
 name = "packed-seq"
+version = "4.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dfb66483c3186c6582f3046d6ec8cd5e9e4db8039f6bd3ca60dce3f895b6a56c"
+dependencies = [
+ "cfg-if",
+ "ensure_simd",
+ "mem_dbg 0.3.4",
+ "rand 0.9.4",
+ "wide 0.7.33",
+]
+
+[[package]]
+name = "packed-seq"
 version = "5.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "547c11b1c156bef3cd4f4c604a77b8cc898bc44b246e8dc05bc560cc893f38cf"
 dependencies = [
  "cfg-if",
  "ensure_simd",
- "mem_dbg",
- "wide",
+ "mem_dbg 0.4.4",
+ "wide 1.7.1",
 ]
 
 [[package]]
@@ -1677,6 +1713,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ref-cast"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e440fb4e4b4147295338efb76001ab9e4efc0e5839df2c47fc5ac2381d365c3"
+dependencies = [
+ "ref-cast-impl",
+]
+
+[[package]]
+name = "ref-cast-impl"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92ecd8964f8453721699a1ed72037b0db49ce2f5a5138486ee89bed6f67cdf3a"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.3",
+]
+
+[[package]]
 name = "regex-automata"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1823,6 +1879,15 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "safe_arch"
+version = "0.7.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96b02de82ddbe1b636e6170c21be622223aea188ef2e139be0a5b219ec215323"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
+name = "safe_arch"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42c6efa15875e6ecb39ca61fb0b0c1a40b84fac5a5ffe71eef7d1000c8eb3f5f"
@@ -1847,11 +1912,21 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "seq-hash"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42b3b0c10f709f85cc44db7d54a0e300093757340b532aa7728b6212ccfebae2"
+dependencies = [
+ "packed-seq 4.4.2",
+ "wide 0.7.33",
+]
+
+[[package]]
+name = "seq-hash"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "530c0c667503dfc7da0b0de24d54c1538ea4df976832f68551591959ec6306ec"
 dependencies = [
- "packed-seq",
+ "packed-seq 5.1.1",
 ]
 
 [[package]]
@@ -1968,12 +2043,25 @@ checksum = "703d5c7ef118737c72f1af64ad2f6f8c5e1921f818cdcb97b8fe6fc69bf66214"
 
 [[package]]
 name = "simd-minimizers"
+version = "2.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4b1ac421046823fcba0f71fd49ce0870f2b9f3a3a46bf6a0bbd037f3a6d3118"
+dependencies = [
+ "clap",
+ "itertools 0.14.0",
+ "packed-seq 4.4.2",
+ "seq-hash 0.1.2",
+ "wide 0.7.33",
+]
+
+[[package]]
+name = "simd-minimizers"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2aeae5c6e7d65b099e2380f1774af827f5993843c0c219e42c6c70d9cba55b72"
 dependencies = [
  "itertools 0.15.0",
- "seq-hash",
+ "seq-hash 0.2.1",
 ]
 
 [[package]]
@@ -2000,9 +2088,9 @@ dependencies = [
 
 [[package]]
 name = "spillover"
-version = "1.1.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c32885ed0faa8930b5730150ec31fa6ece2c9399b947aeb4b496e1ec24f71a3"
+checksum = "8e3e252e62007588a2080c15b69bfb3da3a403b3204fc874fe5eafb785f9442e"
 dependencies = [
  "get-size2",
  "tempfile",
@@ -2011,13 +2099,14 @@ dependencies = [
 
 [[package]]
 name = "spillover-bio"
-version = "1.1.0"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1773a5a318360a84699aeab4656c4a1d5ea1d03a3309c5a4ac5e3f0d05d19780"
+checksum = "deaffd23a6ab071d27ba8b946b612eef7c3038250bfa8d9f310bffa19adc19c9"
 dependencies = [
  "bitnuc",
  "dryice-bio",
  "get-size2",
+ "ref-cast",
  "sha2-const",
  "spillover",
 ]
@@ -2617,12 +2706,22 @@ dependencies = [
 
 [[package]]
 name = "wide"
+version = "0.7.33"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ce5da8ecb62bcd8ec8b7ea19f69a51275e91299be594ea5cc6ef7819e16cd03"
+dependencies = [
+ "bytemuck",
+ "safe_arch 0.7.4",
+]
+
+[[package]]
+name = "wide"
 version = "1.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d920ac99c3c8edce110cb8d07dbb324d6d026011dce85b1e9355b70f0adacc4f"
 dependencies = [
  "bytemuck",
- "safe_arch",
+ "safe_arch 1.2.0",
 ]
 
 [[package]]
