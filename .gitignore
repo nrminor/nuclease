@@ -29,6 +29,10 @@
 
 !src/
 !src/*.rs
+!src/sort/
+!src/sort/*.rs
+!src/sort/tests/
+!src/sort/tests/*.rs
 !src/pipeline/
 !src/pipeline/**/
 !src/pipeline/**/*.rs

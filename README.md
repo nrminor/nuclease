@@ -453,7 +453,7 @@ In both cases, the following steps are all that's needed to do new things in `nu
 
 Read-set operations are the advanced extension point for work that retains, reorders, or emits groups of units. A stateful filter that decides immediately about the current read or pair can still use the simpler per-unit interfaces above. These are internal extension interfaces, not a published library API.
 
-The authoring model stays the same: put reusable configuration in a definition, implement `PrepareExecutionStep<dyn ReadSetTransform>` to create a fresh owned worker, and insert it with `.read_set_transform(definition)`. Compilation preserves surrounding per-unit chains and prepares independent workers for each execution. See [`SortConfig` and its worker](src/sort.rs) for a complete implementation using upstream storage rather than a local sorting engine.
+The authoring model stays the same: put reusable configuration in a definition, implement `PrepareExecutionStep<dyn ReadSetTransform>` to create a fresh owned worker, and insert it with `.read_set_transform(definition)`. Compilation preserves surrounding per-unit chains and prepares independent workers for each execution. See [`SortConfig` and its worker](src/sort/mod.rs) for a complete implementation using upstream storage rather than a local sorting engine.
 
 ```rust
 trait ReadSetTransform: Send + 'static {
