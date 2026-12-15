@@ -176,12 +176,12 @@ mod tests {
 
     fn pair() -> RecordPair<'static> {
         let left = RecordView::new(
-            b"read-1/1",
+            b"read-1/1\tcomment/2",
             b"ACGTTGCAGTACGATCGTACGGAATTCGCCGATGACTGACCTAGGTCAGTACGATC",
             b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
         );
         let right = RecordView::new(
-            b"read-1/2",
+            b"read-1/2 comment/1",
             b"GATCGTACTGACCTAGGTCAGTCATCGGCGAATTCCGTACGATCGTACTGCAACGT",
             b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
         );
