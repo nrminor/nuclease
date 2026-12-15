@@ -29,6 +29,9 @@
 
 !src/
 !src/*.rs
+!src/pipeline/
+!src/pipeline/**/
+!src/pipeline/**/*.rs
 !src/server/
 !src/server/config.rs
 !src/server/input.rs
