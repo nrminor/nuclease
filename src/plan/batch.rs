@@ -3,6 +3,7 @@
 
 use std::{
     panic::{self, AssertUnwindSafe},
+    sync::Arc,
     thread,
 };
 
@@ -24,7 +25,7 @@ pub(crate) struct Parallel<'plan> {
     plan: &'plan mut ExecutablePlan,
     additional: Vec<Worker>,
     scratch: Vec<Scratch>,
-    pool: ThreadPool,
+    pool: Arc<ThreadPool>,
 }
 
 struct Scratch {
@@ -75,7 +76,7 @@ impl ExecutablePlan {
             plan: self,
             additional,
             scratch,
-            pool,
+            pool: Arc::new(pool),
         }))
     }
 }
@@ -152,6 +153,14 @@ impl Parallel<'_> {
         plan.failed = true;
         plan.worker.control.check()?;
 
+        // Only a nonempty batch proves both readers started. Until then the
+        // original lockstep loop can still take over without a sort pool.
+        if let Some(slot) = plan.sort_pool.take()
+            && self.pool.current_num_threads() > 1
+        {
+            slot.get_or_init(|| Arc::clone(&self.pool));
+        }
+
         let count = self.scratch.len().min(pairs.len().div_ceil(MIN_PAIRS));
         let width = pairs.len().div_ceil(count);
         let workers = rayon::iter::once(&mut plan.worker).chain(self.additional.par_iter_mut());
@@ -179,6 +188,76 @@ impl Parallel<'_> {
             progress(destination.observer);
         }
         plan.failed = false;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::ProcessingSettings,
+        pipeline::build_plan,
+        plan::{Execute, ExecutionOutcome},
+        record::RecordView,
+        report::RunLayout,
+        sort::SortResources,
+    };
+
+    #[test]
+    fn paired_sort_retains_the_evaluation_pool_through_finish() -> color_eyre::Result<()> {
+        let settings = ProcessingSettings {
+            sort: true,
+            min_length: 1,
+            ..ProcessingSettings::default()
+        };
+        let dir = tempfile::tempdir()?;
+        let sorting = SortResources::new(140_000, Some(dir.path().to_owned()));
+        let record = RecordView::new(b"read", b"ACGT", b"IIII");
+        let pair = RecordPair::try_new(record.into(), record.into())?;
+        let caller = thread::current().id();
+
+        for workers in [1, 2] {
+            let mut plan = build_plan(&settings, RunLayout::Paired, None, Some(&sorting))?;
+            let slot = Arc::downgrade(plan.sort_pool.as_ref().expect("paired sorter"));
+            let mut observer = RunObserver::new("paired".into());
+            plan.bind(&mut observer)?;
+            let mut sink = |_: &ExecutionOutcome<'_>, _: &mut RunObserver| {
+                assert_eq!(thread::current().id(), caller);
+                Ok(())
+            };
+
+            // Reader startup can still fail after the pool has been built.
+            assert!(plan.parallel(0)?.is_none());
+            drop(plan.parallel(2)?.expect("eligible plan"));
+            assert!(slot.upgrade().expect("prepared").get().is_none());
+
+            let mut batch = plan.parallel(workers)?.expect("eligible plan");
+            let evaluation = Arc::downgrade(&batch.pool);
+            batch.execute(&vec![pair; 4096], &mut observer, &mut sink, |_| {})?;
+            let spills = std::fs::read_dir(dir.path())?.count();
+            assert!(spills > 0);
+            // Leave a nonempty tail for finish, not just already-written runs.
+            batch.execute(&[pair; 2], &mut observer, &mut sink, |_| {})?;
+            assert_eq!(std::fs::read_dir(dir.path())?.count(), spills);
+            drop(batch);
+
+            // Only the sorter owns the handle during the final partial spill.
+            let retained = slot.upgrade().expect("sorter alive");
+            if workers == 1 {
+                assert!(retained.get().is_none());
+                assert!(evaluation.upgrade().is_none());
+            } else {
+                let pool = retained.get().expect("shared pool");
+                assert!(Arc::ptr_eq(pool, &evaluation.upgrade().expect("retained")));
+                assert_eq!(pool.current_num_threads(), workers);
+            }
+            drop(retained);
+            let counts = plan.finish(&mut observer, &mut sink)?;
+            assert_eq!(counts[0].emitted, 4098);
+            assert!(slot.upgrade().is_none());
+            assert!(std::fs::read_dir(dir.path())?.next().is_none());
+        }
         Ok(())
     }
 }

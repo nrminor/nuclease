@@ -12,7 +12,7 @@ use self::{provenance::Provenance, storage::Storage};
 use crate::{
     control::RunControl,
     error::{InternalError, IoError, Result, RunError},
-    plan::{ActiveUnit, ActiveUnitSink, PrepareExecutionStep, ReadSetTransform},
+    plan::{ActiveUnit, ActiveUnitSink, PrepareExecutionStep, ReadSetTransform, RunPool},
 };
 
 /// Compression for temporary runs, independent of the final output.
@@ -48,6 +48,7 @@ impl SortResources {
 /// Every admitted record must have the same provenance, including both mates;
 /// a stream with no provenance is also supported.
 pub(crate) struct SortConfig {
+    pub(crate) pool: Option<RunPool>,
     pub(crate) paired: bool,
     pub(crate) dedup: bool,
     pub(crate) resources: SortResources,

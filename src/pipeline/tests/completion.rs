@@ -32,6 +32,7 @@ fn dedup_boundary_counts_exclude_downstream_single_read_rejections() -> Result<(
     let mut plan = Plan::new()
         .min_length(1)
         .read_set_transform(SortConfig {
+            pool: None,
             paired: false,
             dedup: true,
             resources: SortResources::new(1_048_576, None),
@@ -102,6 +103,7 @@ fn dedup_boundary_counts_exclude_downstream_pair_rejections() -> Result<()> {
     let mut plan = Plan::new()
         .min_length(1)
         .read_set_transform(SortConfig {
+            pool: None,
             paired: true,
             dedup: true,
             resources: SortResources::new(1_048_576, None),

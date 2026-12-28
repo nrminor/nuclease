@@ -28,7 +28,7 @@ use crate::{
     output::{OutputArgs, PairedOutputHandle, SingleOutputHandle},
     pair_merge::MergePairsTransform,
     plan::{
-        ActiveUnit, BuildPlan, ExecutablePlan, Execute, OrphanPolicy, Plan, ReadSetStats,
+        ActiveUnit, BuildPlan, ExecutablePlan, Execute, OrphanPolicy, Plan, ReadSetStats, RunPool,
         UnitOutput,
     },
     progress::ProgressReporter,
@@ -441,12 +441,15 @@ pub(crate) fn build_plan(
         }
     };
 
+    let mut sort_pool = None;
     let plan = if settings.sort || settings.dedup {
         let sorting = sorting.ok_or_else(|| InternalError::PlanInvariant {
             detail: "sorting requested without prepared resources".to_owned(),
         })?;
 
+        sort_pool = (layout == RunLayout::Paired).then(RunPool::default);
         plan.read_set_transform(SortConfig {
+            pool: sort_pool.clone(),
             paired: layout == RunLayout::Paired,
             dedup: settings.dedup,
             resources: sorting.clone(),
@@ -455,7 +458,9 @@ pub(crate) fn build_plan(
         plan
     };
 
-    plan.orphan_policy(OrphanPolicy::DropPair).build()
+    let mut plan = plan.orphan_policy(OrphanPolicy::DropPair).build()?;
+    plan.sort_pool = sort_pool;
+    Ok(plan)
 }
 
 /// Run the CLI-selected ingress path to completion.

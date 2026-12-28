@@ -4,7 +4,7 @@ mod batch;
 mod step;
 mod worker;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bumpalo::Bump;
 
@@ -543,8 +543,12 @@ pub(crate) trait Execute {
     }
 }
 
+/// Storage is prepared before split-file startup and can outlive batch evaluation.
+pub(crate) type RunPool = Arc<OnceLock<Arc<rayon::ThreadPool>>>;
+
 /// The built-in executable plan, owning ordinary steps, scratch, and set boundaries.
 pub(crate) struct ExecutablePlan {
+    pub(crate) sort_pool: Option<RunPool>,
     worker: Worker,
     factories: Vec<(StageId, Arc<dyn PrepareExecutionStep>)>,
     arena: TransformArena,
@@ -581,6 +585,7 @@ impl ExecutablePlan {
                 policy,
                 control: RunControl::default(),
             },
+            sort_pool: None,
             factories: Vec::new(),
             arena: TransformArena::new(),
             failed: false,
