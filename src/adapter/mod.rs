@@ -13,8 +13,8 @@ use crate::{
 pub(crate) mod catalog;
 mod catalogs;
 
+use catalog::AdapterCatalog;
 pub use catalog::AdapterPreset;
-use catalog::{AdapterCatalog, AdapterEntry};
 
 /// SIMD chunk width used by the bytewise adapter mismatch counter.
 const SIMD_LANES: usize = 16;
@@ -51,7 +51,8 @@ impl AdapterMatcher<'_> {
         let mut best: Option<AdapterMatch> = None;
 
         for entry in self.catalog.current_suffix_trim_entries() {
-            let Some(candidate) = self.best_match_for_adapter(read, entry) else {
+            let Some(candidate) = self.best_match_for_adapter(read, entry.sequence.as_bytes())
+            else {
                 continue;
             };
 
@@ -67,12 +68,11 @@ impl AdapterMatcher<'_> {
     }
 
     /// Return the best valid overlap between one read and one adapter sequence.
-    fn best_match_for_adapter(&self, read: &[u8], entry: &AdapterEntry) -> Option<AdapterMatch> {
-        let adapter = entry.sequence.as_bytes();
+    fn best_match_for_adapter(&self, read: &[u8], adapter: &[u8]) -> Option<AdapterMatch> {
         let max_overlap = read.len().min(adapter.len());
-        let mut best: Option<AdapterMatch> = None;
 
-        for overlap in self.min_overlap..=max_overlap {
+        // Length ranks ahead of mismatch count, so the first valid overlap wins.
+        for overlap in (self.min_overlap..=max_overlap).rev() {
             let read_suffix = &read[read.len() - overlap..];
             let adapter_prefix = &adapter[..overlap];
             let max_mismatches = self.max_mismatches(overlap);
@@ -83,21 +83,14 @@ impl AdapterMatcher<'_> {
                 continue;
             };
 
-            let candidate = AdapterMatch {
+            return Some(AdapterMatch {
                 trim_end: read.len() - overlap,
                 overlap,
                 mismatches,
-            };
-
-            if best
-                .as_ref()
-                .is_none_or(|current| candidate.is_better_than(current))
-            {
-                best = Some(candidate);
-            }
+            });
         }
 
-        best
+        None
     }
 
     /// Convert the configured mismatch ratio into an absolute mismatch budget for one overlap.
@@ -105,102 +98,30 @@ impl AdapterMatcher<'_> {
         overlap.saturating_mul(self.max_mismatch_numerator) / self.max_mismatch_denominator
     }
 
-    /// Count mismatches up to a fixed budget, dispatching to SIMD when the overlap is wide enough.
+    /// Count mismatches, stopping as soon as the overlap exceeds its budget.
     fn mismatch_count_bounded(left: &[u8], right: &[u8], max_mismatches: usize) -> Option<usize> {
         debug_assert_eq!(left.len(), right.len());
+        let (left_chunks, left_tail) = left.as_chunks::<SIMD_LANES>();
+        let (right_chunks, right_tail) = right.as_chunks::<SIMD_LANES>();
+        let mut mismatches = 0;
 
-        if left.len() >= 16 {
-            Self::mismatch_count_bounded_simd(left, right, max_mismatches)
-        } else {
-            Self::mismatch_count_bounded_scalar(left, right, max_mismatches)
-        }
-    }
-
-    /// Scalar mismatch counter used for short overlaps and as the SIMD tail fallback.
-    fn mismatch_count_bounded_scalar(
-        left: &[u8],
-        right: &[u8],
-        max_mismatches: usize,
-    ) -> Option<usize> {
-        let mut mismatches = 0_usize;
-
-        for (&lhs, &rhs) in left.iter().zip(right) {
-            if lhs != rhs {
-                mismatches += 1;
-                if mismatches > max_mismatches {
-                    return None;
-                }
-            }
-        }
-
-        Some(mismatches)
-    }
-
-    /// SIMD-accelerated mismatch counter used for adapter overlap scoring.
-    fn mismatch_count_bounded_simd(
-        left: &[u8],
-        right: &[u8],
-        max_mismatches: usize,
-    ) -> Option<usize> {
-        let mut mismatches = 0_usize;
-        let chunks = left.len() / SIMD_LANES;
-        let tail_start = chunks * SIMD_LANES;
-
-        for chunk_idx in 0..chunks {
-            let start = chunk_idx * SIMD_LANES;
-            let lhs = u8x16::from([
-                left[start],
-                left[start + 1],
-                left[start + 2],
-                left[start + 3],
-                left[start + 4],
-                left[start + 5],
-                left[start + 6],
-                left[start + 7],
-                left[start + 8],
-                left[start + 9],
-                left[start + 10],
-                left[start + 11],
-                left[start + 12],
-                left[start + 13],
-                left[start + 14],
-                left[start + 15],
-            ]);
-            let rhs = u8x16::from([
-                right[start],
-                right[start + 1],
-                right[start + 2],
-                right[start + 3],
-                right[start + 4],
-                right[start + 5],
-                right[start + 6],
-                right[start + 7],
-                right[start + 8],
-                right[start + 9],
-                right[start + 10],
-                right[start + 11],
-                right[start + 12],
-                right[start + 13],
-                right[start + 14],
-                right[start + 15],
-            ]);
-
-            let eq = lhs.simd_eq(rhs).to_array();
-            let equal_count = eq.into_iter().filter(|lane| *lane == u8::MAX).count();
-            mismatches += SIMD_LANES - equal_count;
-
+        for (&lhs, &rhs) in left_chunks.iter().zip(right_chunks) {
+            // Turn each mismatch mask into a one so the sum fits in a byte.
+            let unequal = u8x16::from(lhs).simd_ne(u8x16::from(rhs)) & u8x16::splat(1);
+            mismatches += usize::from(unequal.to_array().into_iter().sum::<u8>());
             if mismatches > max_mismatches {
                 return None;
             }
         }
 
-        let tail_mismatches = Self::mismatch_count_bounded_scalar(
-            &left[tail_start..],
-            &right[tail_start..],
-            max_mismatches.saturating_sub(mismatches),
-        )?;
+        for (&lhs, &rhs) in left_tail.iter().zip(right_tail) {
+            mismatches += usize::from(lhs != rhs);
+            if mismatches > max_mismatches {
+                return None;
+            }
+        }
 
-        Some(mismatches + tail_mismatches)
+        Some(mismatches)
     }
 }
 
@@ -277,7 +198,7 @@ impl<T> TrimAdaptersTransform for T where T: BuildPlan {}
 
 #[cfg(test)]
 mod tests {
-    use super::{AdapterMatcher, AdapterTrim, catalogs};
+    use super::{AdapterMatch, AdapterMatcher, AdapterTrim, catalogs};
     use crate::{
         error::{InternalError, RunError},
         plan::{ReadTransform, TransformArena},
@@ -297,6 +218,42 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn mismatch_budget_spans_vectors_and_tail() {
+        let left = [b'A'; 49];
+        let mut right = left;
+        for index in [0, 15, 16, 31, 32, 48] {
+            right[index] = b'C';
+        }
+
+        for len in 0..=left.len() {
+            let expected = bytecount::count(&right[..len], b'C');
+            for budget in 0..=expected + 1 {
+                assert_eq!(
+                    AdapterMatcher::mismatch_count_bounded(&left[..len], &right[..len], budget),
+                    (expected <= budget).then_some(expected),
+                    "length {len}, budget {budget}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn longer_overlap_beats_a_shorter_exact_match() {
+        let trim = AdapterTrim::new(&catalogs::illumina::ILLUMINA_TRUSEQ);
+        let mut read = [b'A'; 17];
+        read[0] = b'C';
+        assert_eq!(
+            trim.default_matcher()
+                .best_match_for_adapter(&read, &[b'A'; 17]),
+            Some(AdapterMatch {
+                trim_end: 0,
+                overlap: 17,
+                mismatches: 1,
+            })
+        );
     }
 
     #[test]
