@@ -255,14 +255,13 @@ impl<T> MinEntropyFilter for T where T: BuildPlan {}
 fn shannon_entropy(sequence: &[u8]) -> f64 {
     let mut counts = [0_u32; 4];
 
+    // Independent comparisons let LLVM vectorize the loop without branching on each base.
     for &base in sequence {
-        match base.to_ascii_uppercase() {
-            b'A' => counts[0] += 1,
-            b'C' => counts[1] += 1,
-            b'G' => counts[2] += 1,
-            b'T' => counts[3] += 1,
-            _ => {}
-        }
+        let base = base.to_ascii_uppercase();
+        counts[0] += u32::from(base == b'A');
+        counts[1] += u32::from(base == b'C');
+        counts[2] += u32::from(base == b'G');
+        counts[3] += u32::from(base == b'T');
     }
 
     let total = counts.iter().sum::<u32>();
@@ -346,6 +345,13 @@ mod tests {
     fn entropy_is_two_for_balanced_bases() {
         let observed = shannon_entropy(b"ACGT");
         assert!((observed - 2.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn entropy_counts_mixed_case_bases() {
+        // Frequencies of 1/2, 1/4, 1/8 and 1/8 give 1.75 bits.
+        let observed = shannon_entropy(b"AAAAaaaaNccccNggNtt");
+        assert!((observed - 1.75).abs() < f64::EPSILON);
     }
 
     #[test]
