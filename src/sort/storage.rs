@@ -1,6 +1,12 @@
 //! Build the arena sorters and borrow records for synchronous insertion.
 
-use spillover::{dedup::NoDedup, merge::MergeConfig};
+use rayon::slice::ParallelSliceMut;
+use spillover::{
+    chunk::{ChunkSorter, EstimateSortMemory, Sequential, SortMemory},
+    compare::Compare,
+    dedup::NoDedup,
+    merge::MergeConfig,
+};
 use spillover_bio::{
     Builder, DryIceCodec, ReadPair, SeqRecordView,
     codec::{Compression, OrphanPairCodec},
@@ -12,12 +18,30 @@ use spillover_bio::{
 };
 
 use super::{SortConfig, SpillCompression, invariant, sort_error};
-use crate::{error::Result, record::RecordView};
+use crate::{error::Result, plan::RunPool, record::RecordView};
 
 type SingleSorter =
     KeyedArenaSorter<ThenQuality<SequenceOrder<38>>, DryIceCodec, NoDedup, RadixThenRefine<38>>;
 type PairOrder = ThenName<ThenQuality<OrphanPairSequenceOrder<38>>>;
-type PairSorter = KeyedArenaSorter<PairOrder, OrphanPairCodec<DryIceCodec>>;
+type PairSorter = KeyedArenaSorter<PairOrder, OrphanPairCodec<DryIceCodec>, NoDedup, PairChunks>;
+
+pub(super) struct PairChunks(Option<RunPool>);
+
+impl<T: Send, C: Compare<T> + Sync + ?Sized> ChunkSorter<T, C> for PairChunks {
+    fn sort(&self, chunk: &mut [T], cmp: &C) {
+        match self.0.as_ref().and_then(|slot| slot.get()) {
+            Some(pool) => pool.install(|| chunk.par_sort_unstable_by(|a, b| cmp.compare(a, b))),
+            None => Sequential.sort(chunk, cmp),
+        }
+    }
+}
+
+impl<T> EstimateSortMemory<T> for PairChunks {
+    fn sort_memory(&self, _: usize, (): &()) -> SortMemory {
+        // Both unstable sorts permute the existing keyed entries in place.
+        SortMemory::NONE
+    }
+}
 
 // A fixed record count can exceed DryIce's block limit when long reads
 // accumulate during a merge. Flush by logical bytes, between whole records.
@@ -55,7 +79,13 @@ impl Storage {
         // Preserve the original tie-breaks: dedup keeps the first sorted unit.
         if config.paired {
             let order = ILLUMINA_ORPHAN_PAIR_ORDER.then_by_quality().then_by_name();
-            Self::Pair(builder.sort_by(order).codec(codec.orphan_pairs()).build())
+            Self::Pair(
+                builder
+                    .sort_by(order)
+                    .codec(codec.orphan_pairs())
+                    .chunk_sort(PairChunks(config.pool.clone()))
+                    .build(),
+            )
         } else {
             Self::Single(builder.sort_by_illumina_and_quality().codec(codec).build())
         }
@@ -84,4 +114,44 @@ impl Storage {
 
 fn borrowed(record: RecordView<'_>) -> SeqRecordView<'_> {
     SeqRecordView::new(record.header(), record.sequence(), record.quality())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cmp::Ordering, thread};
+
+    use rayon::ThreadPoolBuilder;
+
+    use super::*;
+
+    struct CheckThread<'a>(&'a RunPool, thread::ThreadId);
+
+    impl Compare<u32> for CheckThread<'_> {
+        fn compare(&self, left: &u32, right: &u32) -> Ordering {
+            match self.0.get() {
+                Some(pool) => assert!(pool.current_thread_index().is_some()),
+                None => assert_eq!(thread::current().id(), self.1),
+            }
+            left.cmp(right)
+        }
+    }
+
+    #[test]
+    fn paired_chunks_compare_on_the_caller_or_the_published_pool_only() {
+        let slot = RunPool::default();
+        let chunks = PairChunks(Some(slot.clone()));
+        let order = CheckThread(&slot, thread::current().id());
+        let mut items = [3, 1, 2];
+        chunks.sort(&mut items, &order);
+        assert_eq!(items, [1, 2, 3]);
+
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("pool");
+        slot.set(pool.into()).expect("fresh run");
+        items.reverse();
+        chunks.sort(&mut items, &order);
+        assert_eq!(items, [1, 2, 3]);
+    }
 }

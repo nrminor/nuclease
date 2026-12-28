@@ -63,6 +63,7 @@ impl ActiveUnitSink for Collect {
 
 fn config(paired: bool, dedup: bool) -> SortConfig {
     SortConfig {
+        pool: None,
         paired,
         dedup,
         resources: SortResources::new(140_000, None),
@@ -71,6 +72,7 @@ fn config(paired: bool, dedup: bool) -> SortConfig {
 
 fn spill_dedup(paired: bool, dir: &Path, memory_budget: usize) -> SortConfig {
     SortConfig {
+        pool: None,
         paired,
         dedup: true,
         resources: SortResources::new(memory_budget, Some(dir.to_owned())),
