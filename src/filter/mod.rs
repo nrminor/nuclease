@@ -145,6 +145,31 @@ impl MinMeanQuality {
     }
 }
 
+/// Sum Phred+33 scores without converting each byte to floating point.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the length guard bounds the integer sum by 2^53"
+)]
+fn phred_sum(quality: &[u8]) -> f64 {
+    // Preserve the original rounding order if the total could exceed 2^53.
+    let max_exact_len = (1_u64 << f64::MANTISSA_DIGITS) / u64::from(u8::MAX - 33);
+    if quality.len() as u64 > max_exact_len {
+        return quality
+            .iter()
+            .map(|q| f64::from(q.saturating_sub(33)))
+            .sum();
+    }
+
+    // Narrow subtotals let LLVM vectorize the reduction. Even 256 × 222 fits in u16.
+    quality
+        .chunks(256)
+        .map(|chunk| {
+            let subtotal: u16 = chunk.iter().map(|q| u16::from(q.saturating_sub(33))).sum();
+            u64::from(subtotal)
+        })
+        .sum::<u64>() as f64
+}
+
 impl ReadFilter for MinMeanQuality {
     fn code(&self) -> &'static str {
         "min_mean_quality"
@@ -153,18 +178,12 @@ impl ReadFilter for MinMeanQuality {
     type Reason = LowMeanQuality;
 
     fn evaluate(&mut self, record: &RecordView<'_>) -> Result<(), Self::Reason> {
-        let total: f64 = record
-            .quality()
-            .iter()
-            .map(|q| f64::from(q.saturating_sub(33)))
-            .sum();
-        // Counts beyond 2^53 may round, but are not exactly representable as f64;
-        // all lengths and sums previously supported by u32 remain exact.
+        let quality = record.quality();
         #[allow(
             clippy::cast_precision_loss,
             reason = "quality lengths may exceed exact f64 integer precision"
         )]
-        let observed = total / record.quality().len() as f64;
+        let observed = phred_sum(quality) / quality.len() as f64;
 
         if observed < self.min_mean_q {
             Err(LowMeanQuality {})
@@ -287,7 +306,17 @@ mod tests {
 
     #[test]
     fn mean_quality_matches_integer_calculation_at_adjacent_thresholds() {
-        for quality in [&b"!5I"[..], &b"IIII"[..], &b"\0!~"[..], &b"5"[..]] {
+        let mut scores = [u8::MAX; 257];
+        scores[256] = b'5';
+        for quality in [
+            &b"!5I"[..],
+            &b"IIII"[..],
+            &b"\0!~"[..],
+            &b"5"[..],
+            &scores[..255],
+            &scores[..256],
+            &scores[..],
+        ] {
             let total: u32 = quality
                 .iter()
                 .map(|q| u32::from(q.saturating_sub(33)))
