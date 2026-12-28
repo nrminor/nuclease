@@ -65,38 +65,25 @@ impl FromStr for QualityBinCount {
 
 /// Read transform that lossily remaps Phred+33 quality bytes into fewer bins.
 pub(crate) struct QualityBin {
-    boundaries: &'static [u8],
-    representatives: &'static [u8],
+    count: QualityBinCount,
 }
 
 impl QualityBin {
     /// Construct a quality binner using platform-neutral Phred+33 bins.
     pub(crate) const fn new(count: QualityBinCount) -> Self {
-        match count {
-            QualityBinCount::Two => Self {
-                boundaries: &[33 + 20],
-                representatives: &[33 + 10, 33 + 30],
-            },
-            QualityBinCount::Three => Self {
-                boundaries: &[33 + 13, 33 + 27],
-                representatives: &[33 + 6, 33 + 20, 33 + 33],
-            },
-            QualityBinCount::Five => Self {
-                boundaries: &[33 + 8, 33 + 16, 33 + 24, 33 + 32],
-                representatives: &[33 + 4, 33 + 12, 33 + 20, 33 + 28, 33 + 36],
-            },
-        }
+        Self { count }
     }
+}
 
-    fn bin_byte(&self, byte: u8) -> u8 {
-        for (index, &boundary) in self.boundaries.iter().enumerate() {
-            if byte < boundary {
-                return self.representatives[index];
-            }
-        }
-
-        self.representatives[self.boundaries.len()]
+/// Map decoded Phred scores in place and report whether any byte changed.
+fn bin_scores(quality: &mut [u8], representative: impl Fn(u8) -> u8) -> bool {
+    let mut changed = false;
+    for byte in quality {
+        let binned = 33 + representative(byte.saturating_sub(33));
+        changed |= binned != *byte;
+        *byte = binned;
     }
+    changed
 }
 
 impl ReadTransform for QualityBin {
@@ -112,13 +99,18 @@ impl ReadTransform for QualityBin {
         record.validate_lengths()?;
 
         let binned_quality = arena.alloc_slice_copy_mut(record.quality());
-        let mut changed = false;
 
-        for byte in binned_quality.iter_mut() {
-            let binned = self.bin_byte(*byte);
-            changed |= binned != *byte;
-            *byte = binned;
-        }
+        // Select the mapping once per read so LLVM can vectorize each loop.
+        let changed = match self.count {
+            QualityBinCount::Two => bin_scores(binned_quality, |q| if q < 20 { 10 } else { 30 }),
+            QualityBinCount::Three => bin_scores(binned_quality, |q| match q {
+                0..=12 => 6,
+                13..=26 => 20,
+                _ => 33,
+            }),
+            // Eight scores per bin; Q32 and above share the final representative.
+            QualityBinCount::Five => bin_scores(binned_quality, |q| 4 + 8 * (q / 8).min(4)),
+        };
 
         if !changed {
             return Ok(TransformResult {
@@ -140,10 +132,7 @@ impl PrepareExecutionStep for QualityBin {
     }
 
     fn prepare(&self) -> crate::error::Result<Box<dyn crate::plan::ExecutionStep>> {
-        Ok(Box::new(TransformStep(Self {
-            boundaries: self.boundaries,
-            representatives: self.representatives,
-        })))
+        Ok(Box::new(TransformStep(Self::new(self.count))))
     }
 }
 
@@ -371,6 +360,37 @@ mod tests {
         assert!(result.applied);
         assert_eq!(result.record.sequence(), b"");
         assert_eq!(result.record.quality(), b"");
+    }
+
+    #[test]
+    fn quality_bins_match_the_phred_boundaries_for_every_byte() -> crate::error::Result<()> {
+        let arena = TransformArena::new();
+        let quality: Vec<_> = (u8::MIN..=u8::MAX).collect();
+        let input = RecordView::new(b"read", &[b'A'; 256], &quality);
+
+        for (count, boundaries, representatives) in [
+            (QualityBinCount::Two, &[20][..], &[10, 30][..]),
+            (QualityBinCount::Three, &[13, 27][..], &[6, 20, 33][..]),
+            (
+                QualityBinCount::Five,
+                &[8, 16, 24, 32][..],
+                &[4, 12, 20, 28, 36][..],
+            ),
+        ] {
+            let binner = QualityBin::new(count);
+            let result = binner.apply(input, &arena)?;
+            assert!(result.applied);
+            for (&byte, &binned) in quality.iter().zip(result.record.quality()) {
+                let bin = boundaries.partition_point(|&q| byte >= 33 + q);
+                assert_eq!(
+                    binned,
+                    33 + representatives[bin],
+                    "{count} bins, byte {byte}"
+                );
+            }
+            assert!(!binner.apply(result.record, &arena)?.applied);
+        }
+        Ok(())
     }
 
     #[test]
