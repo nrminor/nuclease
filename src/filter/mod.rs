@@ -4,6 +4,7 @@ pub(crate) mod minimizer;
 
 use bytecount::count;
 use std::f64::consts::LN_2;
+use wide::u8x16;
 
 use crate::{
     plan::{BuildPlan, FilterStep, PrepareExecutionStep, ReadFilter, RejectionReason},
@@ -251,19 +252,39 @@ pub(crate) trait MinEntropyFilter: BuildPlan {
 
 impl<T> MinEntropyFilter for T where T: BuildPlan {}
 
-/// Compute Shannon entropy over the canonical DNA alphabet `A/C/G/T`, ignoring other symbols.
-fn shannon_entropy(sequence: &[u8]) -> f64 {
+/// Count A, C, G and T in that order, ignoring case and all other symbols.
+fn canonical_base_counts(sequence: &[u8]) -> [u32; 4] {
     let mut counts = [0_u32; 4];
+    let (chunks, tail) = sequence.as_chunks::<16>();
 
-    // Independent comparisons let LLVM vectorize the loop without branching on each base.
-    for &base in sequence {
+    // Each byte lane gains at most one per chunk. Sum into u32 before it can wrap.
+    for batch in chunks.chunks(usize::from(u8::MAX)) {
+        let mut lane_counts = [u8x16::ZERO; 4];
+        for &chunk in batch {
+            // Setting the ASCII case bit makes only A/a, C/c, G/g and T/t match.
+            let bases = u8x16::from(chunk) | u8x16::splat(0x20);
+            for (lanes, base) in lane_counts.iter_mut().zip(*b"acgt") {
+                *lanes += bases.simd_eq(u8x16::splat(base)) & u8x16::splat(1);
+            }
+        }
+        for (count, lanes) in counts.iter_mut().zip(lane_counts) {
+            *count += lanes.to_array().into_iter().map(u32::from).sum::<u32>();
+        }
+    }
+
+    for &base in tail {
         let base = base.to_ascii_uppercase();
         counts[0] += u32::from(base == b'A');
         counts[1] += u32::from(base == b'C');
         counts[2] += u32::from(base == b'G');
         counts[3] += u32::from(base == b'T');
     }
+    counts
+}
 
+/// Compute Shannon entropy over the canonical DNA alphabet `A/C/G/T`, ignoring other symbols.
+fn shannon_entropy(sequence: &[u8]) -> f64 {
+    let counts = canonical_base_counts(sequence);
     let total = counts.iter().sum::<u32>();
     if total == 0 {
         return 0.0;
@@ -281,7 +302,7 @@ fn shannon_entropy(sequence: &[u8]) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{MinMeanQuality, shannon_entropy};
+    use super::{MinMeanQuality, canonical_base_counts, shannon_entropy};
     use crate::{plan::ReadFilter, record::RecordView};
 
     #[test]
@@ -334,6 +355,21 @@ mod tests {
         let record = RecordView::new(b"read", b"", &quality);
         assert!(MinMeanQuality::new(222.0).evaluate(&record).is_ok());
         assert!(MinMeanQuality::new(222.5).evaluate(&record).is_err());
+    }
+
+    #[test]
+    fn canonical_counts_match_ascii_case_in_vector_and_tail() {
+        for byte in u8::MIN..=u8::MAX {
+            let expected = (*b"ACGT").map(|base| 17 * u32::from(byte.eq_ignore_ascii_case(&base)));
+            assert_eq!(canonical_base_counts(&[byte; 17]), expected, "byte {byte}");
+        }
+    }
+
+    #[test]
+    fn canonical_counts_flush_lanes_before_they_wrap() {
+        // Each lane sees the same base in all 256 consecutive vectors.
+        let sequence = b"ACgt".repeat(1024);
+        assert_eq!(canonical_base_counts(&sequence), [1024; 4]);
     }
 
     #[test]
