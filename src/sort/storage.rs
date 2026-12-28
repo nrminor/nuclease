@@ -13,7 +13,7 @@ use spillover_bio::{
     radix::RadixThenRefine,
     sort::{
         ILLUMINA_ORPHAN_PAIR_ORDER, KeyedArenaSorter, OrphanPairSequenceOrder, SequenceOrder,
-        ThenName, ThenQuality,
+        StoredPrefix, ThenName, ThenQuality,
     },
 };
 
@@ -22,7 +22,7 @@ use crate::{error::Result, plan::RunPool, record::RecordView};
 
 type SingleSorter =
     KeyedArenaSorter<ThenQuality<SequenceOrder<38>>, DryIceCodec, NoDedup, RadixThenRefine<38>>;
-type PairOrder = ThenName<ThenQuality<OrphanPairSequenceOrder<38>>>;
+type PairOrder = ThenName<ThenQuality<StoredPrefix<OrphanPairSequenceOrder<38>, 8>>>;
 type PairSorter = KeyedArenaSorter<PairOrder, OrphanPairCodec<DryIceCodec>, NoDedup, PairChunks>;
 
 pub(super) struct PairChunks(Option<RunPool>);
@@ -78,7 +78,10 @@ impl Storage {
 
         // Preserve the original tie-breaks: dedup keeps the first sorted unit.
         if config.paired {
-            let order = ILLUMINA_ORPHAN_PAIR_ORDER.then_by_quality().then_by_name();
+            let order: PairOrder = ILLUMINA_ORPHAN_PAIR_ORDER
+                .stored_prefix()
+                .then_by_quality()
+                .then_by_name();
             Self::Pair(
                 builder
                     .sort_by(order)

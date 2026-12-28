@@ -827,8 +827,12 @@ fn paired_spills_preserve_whole_pairs_and_the_same_dedup_representatives() {
     fs::create_dir(&spill).expect("spill directory");
     let mut fixture = String::new();
     let quality = "I".repeat(2048);
+    let prefix = "A".repeat(32);
     for index in (0..300).rev() {
-        let r1 = if index % 2 == 0 { "A" } else { "T" }.repeat(2048);
+        // The stored eight bytes tie. The full packed order puts N before C
+        // at base 33, whereas comparing raw bytes here would reverse them.
+        let base = if index % 2 == 0 { "N" } else { "C" };
+        let r1 = format!("{prefix}{}", base.repeat(quality.len() - prefix.len()));
         let r2 = if index % 3 == 0 { "C" } else { "G" }.repeat(2048);
         writeln!(
             fixture,
@@ -857,7 +861,7 @@ fn paired_spills_preserve_whole_pairs_and_the_same_dedup_representatives() {
         let rows = records(&output);
         if flag == "--dedup" {
             // The input is reversed and all qualities tie. Full names decide
-            // which complete pair survives each of (A,C), (A,G), (T,C), (T,G).
+            // which complete pair survives each of (N,C), (N,G), (C,C), (C,G).
             let names: Vec<_> = rows.iter().filter_map(|row| row.lines().next()).collect();
             assert_eq!(
                 names,

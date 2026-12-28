@@ -518,9 +518,9 @@ dependencies = [
 
 [[package]]
 name = "dryice-bio"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34d1dc8f94debd34051ba662aa9990cffdddc8daca6b388a1b4c83c174a8ca61"
+checksum = "38f0592fb8d7092c694bf7cab7768705b32aa51540b697ff4bad9641a8c4b282"
 dependencies = [
  "bitnuc",
  "log",
@@ -1164,9 +1164,9 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libpairassembly"
-version = "0.1.4"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03e7d9cb37de6b4d39dc474ade501cc9b6452df22839245f39b1581efd707412"
+checksum = "9059883d70c259eb3304536cc134b3ac42fb3a99719073911477433be8c6a261"
 dependencies = [
  "itertools 0.14.0",
  "rustc-hash",
@@ -2117,9 +2117,9 @@ dependencies = [
 
 [[package]]
 name = "spillover-bio"
-version = "2.0.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "deaffd23a6ab071d27ba8b946b612eef7c3038250bfa8d9f310bffa19adc19c9"
+checksum = "de59ac23b78b9252dcf5b8711635f4e6938e22fbdb9300e8f07d00e39e29273c"
 dependencies = [
  "bitnuc",
  "dryice-bio",
